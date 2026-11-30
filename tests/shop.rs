@@ -326,6 +326,30 @@ fn the_record_shop_keeps_every_view_current() {
         let db = Shop::open(&dir).version(version).build().unwrap();
         db.read(|r| assert_eq!((revenue(r), sellers(r), dormant(r)), before));
         db.read(|r| assert_eq!(r.order_count.get().unwrap(), Some(4)));
+        // a row read from a table is decoded once and shared
+        db.read(|r| {
+            let a = r.customers.get_shared(&ada).unwrap().unwrap();
+            let b = r.customers.get_shared(&ada).unwrap().unwrap();
+            assert_eq!(a.name, "ada!");
+            assert!(std::sync::Arc::ptr_eq(&a, &b));
+            assert_eq!(Some(&*a), r.customers.get(&ada).unwrap().as_ref());
+            assert!(r.customers.get_shared(&Id::new(1 << 60)).unwrap().is_none());
+            // a view that picks its value out of what is stored
+            let sum = r.revenue.get_shared(&"emea".to_string()).unwrap();
+            assert_eq!(
+                sum.as_deref(),
+                r.revenue.get(&"emea".to_string()).unwrap().as_ref()
+            );
+        });
+        db.write(|tx| {
+            let sum = tx.revenue.get_shared(&"emea".to_string())?;
+            assert_eq!(
+                sum.as_deref(),
+                tx.revenue.get(&"emea".to_string())?.as_ref()
+            );
+            Ok(())
+        })
+        .unwrap();
         drop(db);
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -731,4 +755,81 @@ fn a_keyed_distinct_is_read_in_place_and_published_once() {
         assert_eq!(r.by_item.get(&1).unwrap(), vec![("blues".to_string(), 1)]);
         assert_eq!(r.tag_count.get(&1).unwrap(), Some(1));
     });
+}
+
+#[derive(Schema)]
+struct Notes {
+    notes: Table<u64, Vec<String>>,
+    /// Stores nothing: each note's lines joined, read through `notes`.
+    #[view]
+    joined: MapView<u64, String>,
+    /// The same of the long ones alone.
+    #[view]
+    long: MapView<u64, String>,
+}
+
+impl Declare for Notes {
+    fn declare(b: &mut NotesBuilder) {
+        let joined = b.notes.map(|lines| lines.join("\n"));
+        b.joined.define(&joined);
+        b.long.define(&joined.filter(|_, text| text.len() > 12));
+    }
+}
+
+/// A view that maps a stored value keeps what it made of it, under its
+/// own name, beside the value: its readers share that as a table's
+/// readers share a row.
+#[test]
+fn a_mapped_view_shares_what_it_makes_of_a_stored_value() {
+    use std::sync::Arc;
+    let dir = dir("mapped-shared");
+    let db = Notes::open(&dir).build().unwrap();
+    db.write(|tx| {
+        tx.notes.upsert(1, vec!["a".into(), "b".into()])?;
+        tx.notes
+            .upsert(2, vec!["a long line".into(), "and another".into()])?;
+        Ok(())
+    })
+    .unwrap();
+    let check = |shared: bool| {
+        let before = db.store().read_stats();
+        db.read(|r| {
+            let a = r.joined.get_shared(&2).unwrap().unwrap();
+            let b = r.joined.get_shared(&2).unwrap().unwrap();
+            assert_eq!(*a, "a long line\nand another");
+            assert_eq!(Arc::ptr_eq(&a, &b), shared);
+            // the row itself, and a second view of it, are kept apart
+            let row = r.notes.get_shared(&2).unwrap().unwrap();
+            assert_eq!(row.len(), 2);
+            let long = r.long.get_shared(&2).unwrap().unwrap();
+            assert_eq!(long, a);
+            assert_eq!(
+                Arc::ptr_eq(&long, &r.long.get_shared(&2).unwrap().unwrap()),
+                shared
+            );
+            assert!(!Arc::ptr_eq(&long, &a));
+            assert_eq!(
+                r.joined.get_shared(&1).unwrap().as_deref(),
+                Some(&"a\nb".to_string())
+            );
+            // nothing is kept of what a view leaves out
+            assert_eq!(r.long.get_shared(&1).unwrap(), None);
+            assert_eq!(r.long.get_shared(&1).unwrap(), None);
+            assert_eq!(r.joined.get_shared(&3).unwrap(), None);
+            assert_eq!(r.joined.get(&2).unwrap().as_ref(), Some(&*a));
+        });
+        let after = db.store().read_stats();
+        (
+            after.row_misses - before.row_misses,
+            after.row_hits - before.row_hits,
+        )
+    };
+    // in memory every reader makes its own
+    assert_eq!(check(false), (0, 0));
+    db.checkpoint().unwrap();
+    // 2 as joined, as a row and as long; 1 as joined, and as long twice
+    assert_eq!(check(true), (6, 2));
+    assert_eq!(check(true), (2, 6));
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

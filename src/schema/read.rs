@@ -11,7 +11,10 @@
 use std::{
     borrow::Cow,
     ops::{Bound, RangeBounds},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 use crate::{
@@ -23,6 +26,7 @@ use crate::{
     store::cursor::Cursor,
     store::merge::Merge,
     store::merge::{Mergeless, Tally},
+    store::table::Row,
     store::txn::{KeyspaceId, WriteTx},
     store::{Snapshot, Store},
 };
@@ -35,6 +39,23 @@ use super::{
 /// Reads a register-shaped keyspace as `(K, V)` rows.
 pub(crate) trait KeyedReader<K, V>: Send + Sync {
     fn get(&self, snap: &Snapshot<'_>, key: &K) -> Result<Option<V>>;
+    /// [`get`](Self::get), behind an `Arc` that other readers of the
+    /// value may hold too; see [`Snapshot::get_shared`].
+    fn get_shared(&self, snap: &Snapshot<'_>, key: &K) -> Result<Option<Arc<V>>> {
+        Ok(self.get(snap, key)?.map(Arc::new))
+    }
+    /// What `make` makes of the value, shared as
+    /// [`get_shared`](Self::get_shared) shares the value where the reader
+    /// can keep it under `lens`; see [`Snapshot::get_through`].
+    fn get_through(
+        &self,
+        snap: &Snapshot<'_>,
+        key: &K,
+        _lens: u32,
+        make: &dyn Fn(&V) -> Option<Row>,
+    ) -> Result<Option<Row>> {
+        Ok(self.get(snap, key)?.and_then(|v| make(&v)))
+    }
     fn get_tx(&self, tx: &mut WriteTx<'_>, key: &K) -> Result<Option<V>>;
     fn scan<'s>(
         &self,
@@ -66,6 +87,9 @@ pub(crate) trait Seeker<K, V> {
 pub(crate) struct RegisterReader<K, M: Merge, V> {
     id: KeyspaceId<K, M>,
     pick: Arc<dyn Fn(&M::Value) -> V + Send + Sync>,
+    /// Whether a value is shown whole, as it is stored: `V` is then
+    /// `M::Value`, and a reader can share the store's own.
+    whole: bool,
 }
 
 impl<K, M: Merge, V> RegisterReader<K, M, V> {
@@ -73,13 +97,20 @@ impl<K, M: Merge, V> RegisterReader<K, M, V> {
         id: KeyspaceId<K, M>,
         pick: Arc<dyn Fn(&M::Value) -> V + Send + Sync>,
     ) -> Self {
-        RegisterReader { id, pick }
+        RegisterReader {
+            id,
+            pick,
+            whole: false,
+        }
     }
 }
 
 impl<K, V: Clone + Send + Sync + 'static> RegisterReader<K, Mergeless<V>, V> {
     pub(crate) fn plain(id: KeyspaceId<K, Mergeless<V>>) -> Self {
-        RegisterReader::new(id, Arc::new(|v: &V| v.clone()))
+        RegisterReader {
+            whole: true,
+            ..RegisterReader::new(id, Arc::new(|v: &V| v.clone()))
+        }
     }
 }
 
@@ -115,6 +146,31 @@ where
 {
     fn get(&self, snap: &Snapshot<'_>, key: &K) -> Result<Option<V>> {
         Ok(snap.get(self.id, key)?.map(|v| (self.pick)(&v)))
+    }
+
+    fn get_shared(&self, snap: &Snapshot<'_>, key: &K) -> Result<Option<Arc<V>>> {
+        if self.whole {
+            let Some(value) = snap.get_shared(self.id, key)? else {
+                return Ok(None);
+            };
+            let value: Row = value;
+            // `whole` is set only where the two types are one
+            if let Ok(value) = value.downcast::<V>() {
+                return Ok(Some(value));
+            }
+        }
+        Ok(self.get(snap, key)?.map(Arc::new))
+    }
+
+    fn get_through(
+        &self,
+        snap: &Snapshot<'_>,
+        key: &K,
+        lens: u32,
+        make: &dyn Fn(&V) -> Option<Row>,
+    ) -> Result<Option<Row>> {
+        let pick = &self.pick;
+        snap.get_through(self.id, key, lens, &|stored| make(&pick(stored)))
     }
 
     fn get_tx(&self, tx: &mut WriteTx<'_>, key: &K) -> Result<Option<V>> {
@@ -177,8 +233,22 @@ where
 /// dropped when `f` says so: a filtered or mapped view of a register
 /// that stores nothing.
 pub(crate) struct FilterMappedReader<K, V, W> {
-    pub parent: Arc<dyn KeyedReader<K, V>>,
-    pub f: crate::stream::dynstate::ValueMap<K, V, W>,
+    parent: Arc<dyn KeyedReader<K, V>>,
+    f: crate::stream::dynstate::ValueMap<K, V, W>,
+    /// What this reader's values are kept under where the store keeps
+    /// them: its own number in the process.
+    lens: u32,
+}
+
+impl<K, V, W> FilterMappedReader<K, V, W> {
+    pub(crate) fn new(
+        parent: Arc<dyn KeyedReader<K, V>>,
+        f: crate::stream::dynstate::ValueMap<K, V, W>,
+    ) -> Self {
+        static LENSES: AtomicU32 = AtomicU32::new(1);
+        let lens = LENSES.fetch_add(1, Ordering::Relaxed);
+        FilterMappedReader { parent, f, lens }
+    }
 }
 
 struct FilterMappedSeek<'s, K, V, W> {
@@ -195,6 +265,28 @@ impl<K, V, W> Seeker<K, W> for FilterMappedSeek<'_, K, V, W> {
 impl<K: Data, V: Data, W: Data> KeyedReader<K, W> for FilterMappedReader<K, V, W> {
     fn get(&self, snap: &Snapshot<'_>, key: &K) -> Result<Option<W>> {
         Ok(self.parent.get(snap, key)?.and_then(|v| (self.f)(key, &v)))
+    }
+
+    fn get_shared(&self, snap: &Snapshot<'_>, key: &K) -> Result<Option<Arc<W>>> {
+        let make = |v: &V| (self.f)(key, v).map(|w| Arc::new(w) as Row);
+        let row = self.parent.get_through(snap, key, self.lens, &make)?;
+        Ok(row.map(|row| {
+            row.downcast::<W>()
+                .expect("a lens is one reader's and its values of one type")
+        }))
+    }
+
+    fn get_through(
+        &self,
+        snap: &Snapshot<'_>,
+        key: &K,
+        lens: u32,
+        make: &dyn Fn(&W) -> Option<Row>,
+    ) -> Result<Option<Row>> {
+        // under the lens of the reader asked, which stands for the
+        // whole chain down to the register
+        let both = |v: &V| (self.f)(key, v).and_then(|w| make(&w));
+        self.parent.get_through(snap, key, lens, &both)
     }
 
     fn get_tx(&self, tx: &mut WriteTx<'_>, key: &K) -> Result<Option<W>> {
@@ -332,6 +424,22 @@ impl<'a, K: Data, V: Data> Read<'a, K, V> {
         let reader = self.reader;
         self.at
             .with(|s| reader.get(s, key), |tx| reader.get_tx(tx, key))
+    }
+
+    /// [`get`](Self::get) without a copy of the value to oneself: the
+    /// value behind an `Arc` that other readers may hold as well. Where
+    /// the value is stored as it is shown (a table, or a view that keeps
+    /// whole rows) bog decodes it once and hands the same one to every
+    /// reader while it goes on being read, within the store's
+    /// [`row_cache_size`](crate::StoreOptions::row_cache_size). For a
+    /// wide value that is read often and only looked at, that is most of
+    /// the cost of reading it.
+    pub fn get_shared(&self, key: &K) -> Result<Option<Arc<V>>> {
+        let reader = self.reader;
+        self.at.with(
+            |s| reader.get_shared(s, key),
+            |tx| Ok(reader.get_tx(tx, key)?.map(Arc::new)),
+        )
     }
 
     pub fn contains(&self, key: &K) -> Result<bool> {

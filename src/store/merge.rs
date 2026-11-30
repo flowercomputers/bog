@@ -1,7 +1,7 @@
 use std::{borrow::Cow, convert::Infallible};
 
 use crate::dataflow::Delta;
-use crate::store::codec::{Codec, DecodeError, LayoutHash, decode_all};
+use crate::store::codec::{Codec, DecodeError, LayoutHash, Trust, decode_all_in};
 use crate::store::varint;
 
 pub enum ValOp<M: Merge> {
@@ -35,13 +35,14 @@ pub trait Merge: 'static {
     {
         value.encode(out)
     }
-    /// The value `stored` is the whole encoding of.
+    /// The value `stored` is the whole encoding of, [trusted](Trust)
+    /// as far as the caller can vouch for the bytes.
     #[doc(hidden)]
-    fn decode_stored(stored: &[u8]) -> Result<Self::Value, DecodeError>
+    fn decode_stored(stored: &[u8], trust: Trust) -> Result<Self::Value, DecodeError>
     where
         Self::Value: Codec,
     {
-        decode_all(stored)
+        decode_all_in(stored, trust)
     }
 
     /// Optional fast path for determining when a value should automatically be considered deleted
@@ -90,7 +91,7 @@ impl Merge for Tally {
     fn encode_stored(value: &Delta, out: &mut Vec<u8>) {
         varint::put(out, ((value << 1) ^ (value >> 63)) as u64);
     }
-    fn decode_stored(stored: &[u8]) -> Result<Delta, DecodeError> {
+    fn decode_stored(stored: &[u8], _: Trust) -> Result<Delta, DecodeError> {
         let mut at = 0;
         let n = varint::take(stored, stored.len(), &mut at).ok_or(DecodeError::UnexpectedEof)?;
         if at != stored.len() {
@@ -430,20 +431,26 @@ mod stored_tests {
         for d in [0, 1, -1, 63, -64, 64, -65, 1 << 40, i64::MAX, i64::MIN] {
             let mut b = Vec::new();
             Tally::encode_stored(&d, &mut b);
-            assert_eq!(Tally::decode_stored(&b).unwrap(), d);
+            assert_eq!(Tally::decode_stored(&b, Trust::CHECKED).unwrap(), d);
             if (-64..64).contains(&d) {
                 assert_eq!(b.len(), 1, "{d}");
             }
             b.push(0);
-            assert!(Tally::decode_stored(&b).is_err(), "trailing bytes");
+            assert!(
+                Tally::decode_stored(&b, Trust::CHECKED).is_err(),
+                "trailing bytes"
+            );
         }
-        assert!(Tally::decode_stored(&[]).is_err());
-        assert!(Tally::decode_stored(&[0x80]).is_err());
+        assert!(Tally::decode_stored(&[], Trust::CHECKED).is_err());
+        assert!(Tally::decode_stored(&[0x80], Trust::CHECKED).is_err());
 
         // other merges keep their values as the codec writes them
         let mut b = Vec::new();
         <Mergeless<i64>>::encode_stored(&1, &mut b);
         assert_eq!(b.len(), 8);
-        assert_eq!(<Mergeless<i64>>::decode_stored(&b).unwrap(), 1);
+        assert_eq!(
+            <Mergeless<i64>>::decode_stored(&b, Trust::CHECKED).unwrap(),
+            1
+        );
     }
 }

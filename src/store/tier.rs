@@ -115,7 +115,7 @@ impl Shared {
             }
             if table.set_mapped(map).is_ok() && map {
                 // its blocks are no use to the cache now
-                self.cache.forget(table.number());
+                self.cache.forget_blocks(table.number());
             }
         }
         // with every table mapped that can be, there is nothing to choose

@@ -19,7 +19,7 @@ use std::{
 use crate::{
     error::{Error, Result},
     store::Resident,
-    store::codec::{Codec, OrderedCodec, decode_all_ordered},
+    store::codec::{Codec, OrderedCodec, Trust, decode_all_ordered_in},
     store::merge::Change,
     store::merge::Merge,
     store::table::TableCursor,
@@ -329,8 +329,10 @@ where
             Some((k, v)) => {
                 let bad = |e| Error::corrupt(cursor.path(), 0, format!("keyspace {ks}: {e}"));
                 Some((
-                    decode_all_ordered::<K>(k).map_err(bad)?,
-                    v.map(M::decode_stored).transpose().map_err(bad)?,
+                    decode_all_ordered_in::<K>(k, Trust::TABLE).map_err(bad)?,
+                    v.map(|v| M::decode_stored(v, Trust::TABLE))
+                        .transpose()
+                        .map_err(bad)?,
                 ))
             }
         };

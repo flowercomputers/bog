@@ -291,11 +291,69 @@ pub trait Codec: Sized + ResidentSize + Layout {
     fn encode(&self, out: &mut Vec<u8>);
     fn decode(b: &mut &[u8]) -> Result<Self>;
     fn encode_size(&self) -> usize;
+
+    /// [`decode`](Self::decode), told how far to [trust](Trust) the
+    /// bytes. A type made of others passes the trust on to them; one
+    /// that does not know about it checks everything, as `decode` does.
+    #[doc(hidden)]
+    fn decode_in(b: &mut &[u8], _trust: Trust) -> Result<Self> {
+        Self::decode(b)
+    }
+}
+
+/// How far a decoder may trust its input: whether the bytes are known to
+/// be what the same type's encoder wrote, so that what the encoder
+/// guarantees need not be checked again. Today that is one thing: a
+/// string's bytes are UTF-8.
+///
+/// bog trusts the entries of its own tables, which it wrote, whose
+/// keyspaces it has matched to their types by [`Layout`], and whose
+/// blocks it has checksummed. Everything else is [checked](Self::CHECKED).
+#[derive(Clone, Copy, Debug)]
+pub struct Trust(bool);
+
+impl Trust {
+    /// Trust nothing: any bytes decode to a valid value or to an error.
+    pub const CHECKED: Trust = Trust(false);
+
+    /// The entries of a table: see [`Trust`].
+    // SAFETY: used only to decode a table entry's key or value as the
+    // types its keyspace was written with.
+    pub(crate) const TABLE: Trust = unsafe { Trust::written() };
+
+    /// Trust that every byte decoded under this was written by the
+    /// encoder of the type it is decoded as.
+    ///
+    /// # Safety
+    ///
+    /// It must be so. Decoding other bytes under this trust can make a
+    /// `String` that is not UTF-8, which is undefined behaviour.
+    pub const unsafe fn written() -> Trust {
+        Trust(true)
+    }
+
+    fn str(self, bytes: &[u8]) -> Result<&str> {
+        if self.0 {
+            // SAFETY: whoever made this trust vouched that these bytes
+            // were written by a string's encoder, which writes a `str`'s
+            // bytes: see `written`.
+            Ok(unsafe { str::from_utf8_unchecked(bytes) })
+        } else {
+            str::from_utf8(bytes).map_err(|_| DecodeError::InvalidUtf8)
+        }
+    }
 }
 pub trait OrderedCodec: Ord + Sized + ResidentSize + Layout {
     fn encode_ordered(&self, out: &mut Vec<u8>);
     fn decode_ordered(b: &mut &[u8]) -> Result<Self>;
     fn encode_ordered_size(&self) -> usize;
+
+    /// [`decode_ordered`](Self::decode_ordered), told how far to
+    /// [trust](Trust) the bytes; see [`Codec::decode_in`].
+    #[doc(hidden)]
+    fn decode_ordered_in(b: &mut &[u8], _trust: Trust) -> Result<Self> {
+        Self::decode_ordered(b)
+    }
 
     /// A `Vec<Self>` as a key. A length prefix would sort `[5]` before
     /// `[1, 2]`, so each element is preceded by 0x01 and the list ends
@@ -312,12 +370,12 @@ pub trait OrderedCodec: Ord + Sized + ResidentSize + Layout {
         out.push(0);
     }
     #[doc(hidden)]
-    fn decode_ordered_seq(b: &mut &[u8]) -> Result<Vec<Self>> {
+    fn decode_ordered_seq(b: &mut &[u8], trust: Trust) -> Result<Vec<Self>> {
         let mut v = Vec::new();
         loop {
             match take_u8(b)? {
                 0 => return Ok(v),
-                1 => v.push(Self::decode_ordered(b)?),
+                1 => v.push(Self::decode_ordered_in(b, trust)?),
                 tag => {
                     return Err(DecodeError::InvalidTag {
                         what: "vec marker",
@@ -362,8 +420,20 @@ pub fn decode_all<T: Codec>(mut b: &[u8]) -> Result<T> {
 }
 
 /// Decode an ordered value that must occupy the whole slice.
-pub fn decode_all_ordered<T: OrderedCodec>(mut b: &[u8]) -> Result<T> {
-    let v = T::decode_ordered(&mut b)?;
+pub fn decode_all_ordered<T: OrderedCodec>(b: &[u8]) -> Result<T> {
+    decode_all_ordered_in(b, Trust::CHECKED)
+}
+
+/// [`decode_all`] under a [`Trust`].
+pub(crate) fn decode_all_in<T: Codec>(mut b: &[u8], trust: Trust) -> Result<T> {
+    let v = T::decode_in(&mut b, trust)?;
+    check_empty(b)?;
+    Ok(v)
+}
+
+/// [`decode_all_ordered`] under a [`Trust`].
+pub(crate) fn decode_all_ordered_in<T: OrderedCodec>(mut b: &[u8], trust: Trust) -> Result<T> {
+    let v = T::decode_ordered_in(&mut b, trust)?;
     check_empty(b)?;
     Ok(v)
 }
@@ -430,9 +500,12 @@ impl<T: Codec> Codec for Option<T> {
         }
     }
     fn decode(b: &mut &[u8]) -> Result<Self> {
+        Self::decode_in(b, Trust::CHECKED)
+    }
+    fn decode_in(b: &mut &[u8], trust: Trust) -> Result<Self> {
         match take_u8(b)? {
             0 => Ok(None),
-            1 => Ok(Some(T::decode(b)?)),
+            1 => Ok(Some(T::decode_in(b, trust)?)),
             tag => Err(DecodeError::InvalidTag {
                 what: "option",
                 tag,
@@ -457,9 +530,12 @@ impl<T: OrderedCodec> OrderedCodec for Option<T> {
         }
     }
     fn decode_ordered(b: &mut &[u8]) -> Result<Self> {
+        Self::decode_ordered_in(b, Trust::CHECKED)
+    }
+    fn decode_ordered_in(b: &mut &[u8], trust: Trust) -> Result<Self> {
         match take_u8(b)? {
             0 => Ok(None),
-            1 => Ok(Some(T::decode_ordered(b)?)),
+            1 => Ok(Some(T::decode_ordered_in(b, trust)?)),
             tag => Err(DecodeError::InvalidTag {
                 what: "option",
                 tag,
@@ -500,10 +576,13 @@ impl<T: OrderedCodec> OrderedCodec for crate::dataflow::state::Edge<T> {
         }
     }
     fn decode_ordered(b: &mut &[u8]) -> Result<Self> {
+        Self::decode_ordered_in(b, Trust::CHECKED)
+    }
+    fn decode_ordered_in(b: &mut &[u8], trust: Trust) -> Result<Self> {
         use crate::dataflow::state::Edge;
         match take_u8(b)? {
             0 => Ok(Edge::Lo),
-            1 => Ok(Edge::Val(T::decode_ordered(b)?)),
+            1 => Ok(Edge::Val(T::decode_ordered_in(b, trust)?)),
             2 => Ok(Edge::Hi),
             tag => Err(DecodeError::InvalidTag { what: "edge", tag }),
         }
@@ -625,7 +704,7 @@ impl OrderedCodec for u8 {
     fn encode_ordered_seq(seq: &[u8], out: &mut Vec<u8>) {
         put_escaped(seq, out)
     }
-    fn decode_ordered_seq(b: &mut &[u8]) -> Result<Vec<u8>> {
+    fn decode_ordered_seq(b: &mut &[u8], _: Trust) -> Result<Vec<u8>> {
         Ok(take_escaped(b)?.into_owned())
     }
     fn encode_ordered_seq_size(seq: &[u8]) -> usize {
@@ -663,7 +742,10 @@ impl<T: Codec, const N: usize> Codec for [T; N] {
         }
     }
     fn decode(b: &mut &[u8]) -> Result<Self> {
-        decode_array(|| T::decode(b))
+        Self::decode_in(b, Trust::CHECKED)
+    }
+    fn decode_in(b: &mut &[u8], trust: Trust) -> Result<Self> {
+        decode_array(|| T::decode_in(b, trust))
     }
     fn encode_size(&self) -> usize {
         let mut size = 0;
@@ -680,7 +762,10 @@ impl<T: OrderedCodec, const N: usize> OrderedCodec for [T; N] {
         }
     }
     fn decode_ordered(b: &mut &[u8]) -> Result<Self> {
-        decode_array(|| T::decode_ordered(b))
+        Self::decode_ordered_in(b, Trust::CHECKED)
+    }
+    fn decode_ordered_in(b: &mut &[u8], trust: Trust) -> Result<Self> {
+        decode_array(|| T::decode_ordered_in(b, trust))
     }
     fn encode_ordered_size(&self) -> usize {
         let mut size = 0;
@@ -717,6 +802,9 @@ impl<T: Codec> Codec for Vec<T> {
         }
     }
     fn decode(b: &mut &[u8]) -> Result<Self> {
+        Self::decode_in(b, Trust::CHECKED)
+    }
+    fn decode_in(b: &mut &[u8], trust: Trust) -> Result<Self> {
         let len = take_len(b)?;
         // The length prefix is untrusted; a corrupt 0xFFFF_FFFF must not allocate 4 GiB
         // up front. Every non-zero-sized element costs at least one byte, so the
@@ -724,7 +812,7 @@ impl<T: Codec> Codec for Vec<T> {
         // bound loose, but then there is nothing to allocate anyway.)
         let mut v = Vec::with_capacity(len.min(b.len()));
         for _ in 0..len {
-            v.push(T::decode(b)?);
+            v.push(T::decode_in(b, trust)?);
         }
         Ok(v)
     }
@@ -744,7 +832,10 @@ impl<T: OrderedCodec> OrderedCodec for Vec<T> {
         T::encode_ordered_seq(self, out)
     }
     fn decode_ordered(b: &mut &[u8]) -> Result<Self> {
-        T::decode_ordered_seq(b)
+        T::decode_ordered_seq(b, Trust::CHECKED)
+    }
+    fn decode_ordered_in(b: &mut &[u8], trust: Trust) -> Result<Self> {
+        T::decode_ordered_seq(b, trust)
     }
     fn encode_ordered_size(&self) -> usize {
         T::encode_ordered_seq_size(self)
@@ -824,10 +915,12 @@ macro_rules! impl_str_codec {
                 out.extend_from_slice(self.as_bytes());
             }
             fn decode(b: &mut &[u8]) -> Result<Self> {
+                Self::decode_in(b, Trust::CHECKED)
+            }
+            fn decode_in(b: &mut &[u8], trust: Trust) -> Result<Self> {
                 let len = take_len(b)?;
                 let bytes = take_bytes(b, len)?;
-                let s = str::from_utf8(bytes).map_err(|_| DecodeError::InvalidUtf8)?;
-                Ok(<$t>::from(s))
+                Ok(<$t>::from(trust.str(bytes)?))
             }
             fn encode_size(&self) -> usize {
                 len_size(self.len()) + self.as_bytes().len()
@@ -838,9 +931,11 @@ macro_rules! impl_str_codec {
                 put_escaped(self.as_bytes(), out);
             }
             fn decode_ordered(b: &mut &[u8]) -> Result<Self> {
+                Self::decode_ordered_in(b, Trust::CHECKED)
+            }
+            fn decode_ordered_in(b: &mut &[u8], trust: Trust) -> Result<Self> {
                 let bytes = take_escaped(b)?;
-                let s = str::from_utf8(&bytes).map_err(|_| DecodeError::InvalidUtf8)?;
-                Ok(<$t>::from(s))
+                Ok(<$t>::from(trust.str(&bytes)?))
             }
             fn encode_ordered_size(&self) -> usize {
                 escaped_size(self.as_bytes())
@@ -864,7 +959,10 @@ macro_rules! impl_tuple_codec {
         impl<$($name: Codec),+> Codec for ($($name,)+) {
             fn encode(&self, out: &mut Vec<u8>) { $( self.$idx.encode(out); )+ }
             fn decode(b: &mut &[u8]) -> Result<Self> {
-                Ok(($( <$name as Codec>::decode(b)?, )+))
+                Self::decode_in(b, Trust::CHECKED)
+            }
+            fn decode_in(b: &mut &[u8], trust: Trust) -> Result<Self> {
+                Ok(($( <$name as Codec>::decode_in(b, trust)?, )+))
             }
             fn encode_size(&self) -> usize {
                 0 $( + self.$idx.encode_size() )+
@@ -873,7 +971,10 @@ macro_rules! impl_tuple_codec {
         impl<$($name: OrderedCodec),+> OrderedCodec for ($($name,)+) {
             fn encode_ordered(&self, out: &mut Vec<u8>) { $( self.$idx.encode_ordered(out); )+ }
             fn decode_ordered(b: &mut &[u8]) -> Result<Self> {
-                Ok(($( <$name as OrderedCodec>::decode_ordered(b)?, )+))
+                Self::decode_ordered_in(b, Trust::CHECKED)
+            }
+            fn decode_ordered_in(b: &mut &[u8], trust: Trust) -> Result<Self> {
+                Ok(($( <$name as OrderedCodec>::decode_ordered_in(b, trust)?, )+))
             }
             fn encode_ordered_size(&self) -> usize {
                 0 $( + self.$idx.encode_ordered_size() )+
@@ -926,7 +1027,10 @@ impl<T: Codec> Codec for std::cmp::Reverse<T> {
         self.0.encode(out)
     }
     fn decode(b: &mut &[u8]) -> Result<Self> {
-        T::decode(b).map(std::cmp::Reverse)
+        Self::decode_in(b, Trust::CHECKED)
+    }
+    fn decode_in(b: &mut &[u8], trust: Trust) -> Result<Self> {
+        T::decode_in(b, trust).map(std::cmp::Reverse)
     }
     fn encode_size(&self) -> usize {
         self.0.encode_size()
@@ -949,11 +1053,14 @@ impl<T: OrderedCodec> OrderedCodec for std::cmp::Reverse<T> {
         out.extend_from_slice(&inner);
     }
     fn decode_ordered(b: &mut &[u8]) -> Result<Self> {
+        Self::decode_ordered_in(b, Trust::CHECKED)
+    }
+    fn decode_ordered_in(b: &mut &[u8], trust: Trust) -> Result<Self> {
         // T's decoder reads plain bytes and stops where its encoding
         // ends, so un-complement what follows and advance by what it took
         let plain: Vec<u8> = b.iter().map(|byte| !byte).collect();
         let mut rest = &plain[..];
-        let v = T::decode_ordered(&mut rest)?;
+        let v = T::decode_ordered_in(&mut rest, trust)?;
         *b = &b[plain.len() - rest.len()..];
         Ok(std::cmp::Reverse(v))
     }
@@ -1083,6 +1190,73 @@ mod length_tests {
         assert!(decode_all::<Vec<u8>>(&[]).is_err());
         // more length bytes than a length has
         assert!(decode_all::<String>(&[0xff; 11]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod trust_tests {
+    use super::*;
+
+    fn encoded<T: Codec>(v: &T) -> Vec<u8> {
+        let mut b = Vec::new();
+        v.encode(&mut b);
+        b
+    }
+
+    fn ordered<T: OrderedCodec>(v: &T) -> Vec<u8> {
+        let mut b = Vec::new();
+        v.encode_ordered(&mut b);
+        b
+    }
+
+    type Deep = Option<Vec<(u32, String, [String; 2])>>;
+
+    #[test]
+    fn what_bog_wrote_decodes_the_same_without_the_check() {
+        let deep: Deep = Some(vec![
+            (7, "naïve".into(), ["a".into(), String::new()]),
+            (9, "x".repeat(300), ["日本".into(), "b".into()]),
+        ]);
+        let bytes = encoded(&deep);
+        assert_eq!(decode_all_in::<Deep>(&bytes, Trust::TABLE).unwrap(), deep);
+        assert_eq!(decode_all::<Deep>(&bytes).unwrap(), deep);
+
+        let key = (
+            3u8,
+            "naïve\0key".to_string(),
+            std::cmp::Reverse("z".to_string()),
+        );
+        let bytes = ordered(&key);
+        let back: (u8, String, std::cmp::Reverse<String>) =
+            decode_all_ordered_in(&bytes, Trust::TABLE).unwrap();
+        assert_eq!(back, key);
+    }
+
+    #[test]
+    fn a_checked_decode_refuses_bad_text_however_deep_it_is() {
+        // the same shape with bytes where the text is: not UTF-8
+        let bad: Option<Vec<Vec<u8>>> = Some(vec![b"fine".to_vec(), vec![0xff, 0xfe]]);
+        let bytes = encoded(&bad);
+        assert!(decode_all::<Option<Vec<String>>>(&bytes).is_err());
+        let fine: Option<Vec<Vec<u8>>> = Some(vec![b"fine".to_vec()]);
+        assert_eq!(
+            decode_all::<Option<Vec<String>>>(&encoded(&fine)).unwrap(),
+            Some(vec!["fine".to_string()])
+        );
+        assert!(decode_all_ordered::<(u8, String)>(&ordered(&(1u8, vec![0xffu8, 0xfe]))).is_err());
+    }
+
+    #[test]
+    fn trust_is_in_the_text_alone_and_the_shape_is_still_checked() {
+        let bytes = encoded(&vec!["abc".to_string(), "de".to_string()]);
+        for cut in 0..bytes.len() {
+            assert!(decode_all_in::<Vec<String>>(&bytes[..cut], Trust::TABLE).is_err());
+        }
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert!(decode_all_in::<Vec<String>>(&longer, Trust::TABLE).is_err());
+        // a length that overruns
+        assert!(decode_all_in::<String>(&[0xff, 0xff, 0xff, 0xff, 0x0f], Trust::TABLE).is_err());
     }
 }
 

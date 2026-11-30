@@ -1999,7 +1999,7 @@ fn tallies_sum_at_every_level() {
             assert!(v.is_none_or(|v| v.len() == 1), "{v:?}");
             rows.push((
                 crate::store::codec::decode_all_ordered::<u8>(k).unwrap(),
-                v.map(|v| Tally::decode_stored(v).unwrap()),
+                v.map(|v| Tally::decode_stored(v, crate::store::codec::Trust::CHECKED).unwrap()),
             ));
             c.advance().unwrap();
         }
@@ -2409,4 +2409,118 @@ fn a_store_in_another_format_is_refused_whichever_file_says_so() {
     // and put back as it was, it opens with everything in it
     let store = open(&dir, DurabilityPolicy::RELAXED).unwrap();
     assert_eq!((read(&store, 1), read(&store, 2)), (Some(10), Some(20)));
+}
+
+#[test]
+fn a_shared_read_decodes_a_table_value_once_and_forgets_it_with_the_table() {
+    const DOCS: KeyspaceId<u32, crate::Mergeless<Vec<String>>> = KeyspaceId::new(9);
+    const SUMS: KeyspaceId<u32, Tally> = KeyspaceId::new(10);
+    let doc = |i: u32| vec![format!("doc {i}"), "naïve".repeat(i as usize % 7)];
+    let dir = tmpdir("shared");
+    let build = |rows: usize| {
+        StoreBuilder::new(DurabilityPolicy::RELAXED)
+            .dir(&dir)
+            .keyspace(DOCS)
+            .keyspace(SUMS)
+            .row_cache_size(rows)
+            .build()
+            .unwrap()
+    };
+    let write = |store: &Store, keys: std::ops::Range<u32>, del: Option<u32>| {
+        let mut tx = store.begin().unwrap();
+        let mut ks = tx.keyspace(DOCS);
+        for i in keys.clone() {
+            ks.absorb(i, Change::Insert(doc(i))).unwrap();
+        }
+        if let Some(k) = del {
+            let gone = ks.resolve(&k, Change::Delete(Vec::new())).unwrap().unwrap();
+            ks.absorb(k, gone).unwrap();
+        }
+        let mut sums = tx.keyspace(SUMS);
+        for i in keys {
+            sums.add(i, i as i64 + 1).unwrap();
+        }
+        store.finish(tx).unwrap();
+    };
+    let store = build(1 << 20);
+    write(&store, 0..500, None);
+
+    // in memory there is nothing to keep: each reader gets its own
+    let snap = store.snapshot();
+    let a = snap.get_shared(DOCS, &7).unwrap().unwrap();
+    let b = snap.get_shared(DOCS, &7).unwrap().unwrap();
+    assert_eq!(*a, doc(7));
+    assert!(!Arc::ptr_eq(&a, &b));
+    assert_eq!(store.read_stats().row_misses, 0);
+    assert_eq!(store.stats().row_cache_bytes, 0);
+    drop(snap);
+
+    store.checkpoint().unwrap();
+    let snap = store.snapshot();
+    let a = snap.get_shared(DOCS, &7).unwrap().unwrap();
+    let b = snap.get_shared(DOCS, &7).unwrap().unwrap();
+    assert_eq!(*a, doc(7));
+    assert!(Arc::ptr_eq(&a, &b), "the second reader holds the first's");
+    let stats = store.read_stats();
+    assert_eq!((stats.row_misses, stats.row_hits), (1, 1));
+    assert!(store.stats().row_cache_bytes > 0);
+    assert_eq!(snap.get_shared(DOCS, &9_999).unwrap(), None);
+    for i in 0..500 {
+        assert_eq!(*snap.get_shared(DOCS, &i).unwrap().unwrap(), doc(i));
+        assert_eq!(snap.get(DOCS, &i).unwrap().as_deref(), Some(&doc(i)));
+    }
+    // a sum is made by the reader, not kept
+    let s = snap.get_shared(SUMS, &7).unwrap().unwrap();
+    assert_eq!(*s, 8);
+    assert!(!Arc::ptr_eq(
+        &s,
+        &snap.get_shared(SUMS, &7).unwrap().unwrap()
+    ));
+    let stats = store.read_stats();
+    assert_eq!((stats.row_misses, stats.row_hits), (500, 2));
+    drop(snap);
+
+    // a newer value, a newer tombstone, and then a newer table of both
+    write(&store, 7..8, Some(8));
+    let newer = |store: &Store| {
+        let snap = store.snapshot();
+        assert_eq!(*snap.get_shared(DOCS, &7).unwrap().unwrap(), doc(7));
+        assert_eq!(snap.get_shared(DOCS, &8).unwrap(), None);
+        assert_eq!(*snap.get_shared(DOCS, &9).unwrap().unwrap(), doc(9));
+    };
+    newer(&store);
+    store.checkpoint().unwrap();
+    newer(&store);
+    // the value outlives the tables it was read from, and their rows go
+    let held = store.snapshot().get_shared(DOCS, &9).unwrap().unwrap();
+    assert!(store.compact().unwrap());
+    assert_eq!(store.stats().row_cache_bytes, 0);
+    assert_eq!(*held, doc(9));
+    newer(&store);
+    drop(store);
+
+    // a small cache keeps a few and gives the rest up
+    let store = build(4 << 10);
+    let snap = store.snapshot();
+    for _ in 0..2 {
+        for i in (0..500).filter(|&i| i != 8) {
+            assert_eq!(*snap.get_shared(DOCS, &i).unwrap().unwrap(), doc(i));
+        }
+    }
+    let kept = store.stats().row_cache_bytes;
+    assert!(kept > 0 && kept <= 4 << 10, "{kept}");
+    drop(snap);
+    drop(store);
+
+    // and with none every read decodes
+    let store = build(0);
+    let snap = store.snapshot();
+    let a = snap.get_shared(DOCS, &7).unwrap().unwrap();
+    let b = snap.get_shared(DOCS, &7).unwrap().unwrap();
+    assert!(*a == doc(7) && !Arc::ptr_eq(&a, &b));
+    assert_eq!(store.stats().row_cache_bytes, 0);
+    assert_eq!(store.read_stats().row_hits, 0);
+    drop(snap);
+    drop(store);
+    fs::remove_dir_all(&dir).unwrap();
 }

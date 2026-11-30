@@ -19,6 +19,10 @@ pub struct StoreOptions {
     pub block_size: usize,
     /// Bytes of table blocks to keep cached.
     pub cache_size: usize,
+    /// Bytes of decoded values to keep for readers that
+    /// [share](crate::store::Snapshot::get_shared) them, by estimate.
+    /// Zero keeps none, and a shared read then decodes every time.
+    pub row_cache_size: usize,
     /// Bytes of tables to serve from mappings of their files, read in
     /// place with no cache between. Tables are mapped, the most read for
     /// their size first, while they fit in this; the rest are read
@@ -56,6 +60,7 @@ impl Default for StoreOptions {
             tx_memory_limit: 64 << 20,
             block_size: DEFAULT_BLOCK_SIZE,
             cache_size: 32 << 20,
+            row_cache_size: 32 << 20,
             map_size: 256 << 20,
             max_tables: 8,
             compaction_width: 4,
@@ -77,11 +82,12 @@ impl StoreOptions {
     /// | `memtable_limit` | 1/4 (commits wait at twice it) |
     /// | `tx_memory_limit` | 1/4 |
     /// | `cache_size` | 1/8 |
+    /// | `row_cache_size` | 1/16 |
     /// | `map_size` | 3/8 |
     /// | `graph_retain` | 1/32 |
     /// | `wal_limit` | at most 1/4, since open replays it into memory |
     ///
-    /// Without `map_size` those are at most 29/32 of the budget; the rest
+    /// Without `map_size` those are at most 31/32 of the budget; the rest
     /// is for what has no limit of its own: table and run indexes, layers
     /// held by old snapshots, and unread subscriptions.
     /// [`MemoryStats::total`] is the figure to hold against the budget.
@@ -102,6 +108,9 @@ impl StoreOptions {
         }
         if o.cache_size == default.cache_size {
             o.cache_size = budget / 8;
+        }
+        if o.row_cache_size == default.row_cache_size {
+            o.row_cache_size = budget / 16;
         }
         if o.map_size == default.map_size {
             o.map_size = budget / 8 * 3;
@@ -144,6 +153,7 @@ impl StoreOptions {
             ("tx-memory-limit", self.tx_memory_limit as u64),
             ("block-size", self.block_size as u64),
             ("cache-size", self.cache_size as u64),
+            ("row-cache-size", self.row_cache_size as u64),
             ("map-size", self.map_size as u64),
             ("max-tables", self.max_tables as u64),
             ("compaction-width", self.compaction_width as u64),
@@ -219,6 +229,8 @@ pub struct MemoryStats {
     pub wal_bytes: u64,
     /// Table blocks in the cache.
     pub cache_bytes: usize,
+    /// Decoded values kept for shared reads, by estimate.
+    pub row_cache_bytes: usize,
     /// Bytes of the blocks served from mappings: the most their pages can
     /// hold of the machine's memory. Not part of [`total`](Self::total).
     pub mapped_bytes: u64,
@@ -257,6 +269,7 @@ impl MemoryStats {
     pub fn total(&self) -> usize {
         self.memtable_bytes
             + self.cache_bytes
+            + self.row_cache_bytes
             + self.index_bytes
             + self.filter_bytes
             + self.run_index_bytes
@@ -313,6 +326,11 @@ pub struct ReadStats {
     /// Tables a scan of one group did not open, their filters holding
     /// nothing of the group.
     pub filtered_scans: u64,
+    /// [Shared](crate::store::Snapshot::get_shared) reads of a table
+    /// that found the value already decoded.
+    pub row_hits: u64,
+    /// Shared reads of a table that decoded the value.
+    pub row_misses: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

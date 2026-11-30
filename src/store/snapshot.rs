@@ -70,7 +70,7 @@ impl<'s> Snapshot<'s> {
             for table in tables {
                 if let Some((block, range)) = table.get(ks, &probe, &self.store.cache)? {
                     let value = range
-                        .map(|r| M::decode_stored(&block[r]))
+                        .map(|r| M::decode_stored(&block[r], Trust::TABLE))
                         .transpose()
                         .map_err(|e| {
                             Error::corrupt(table.path(), 0, format!("keyspace {ks}: {e}"))
@@ -85,6 +85,110 @@ impl<'s> Snapshot<'s> {
             }
         }
         Ok(sum.filter(|s| !M::consider_delete(s)))
+    }
+
+    /// [`get`](Self::get), sharing the value with other readers where
+    /// that saves decoding it. A value read from a table is decoded once
+    /// and kept, within the store's
+    /// [`row_cache_size`](crate::store::StoreOptions::row_cache_size),
+    /// for as long as it goes on being read; every reader of it gets the
+    /// same allocation. This is for wide values read often and only
+    /// looked at.
+    ///
+    /// A value still in memory is cloned, and so is the sum an additive
+    /// keyspace makes, since neither is worth keeping twice.
+    pub fn get_shared<K, M>(
+        &self,
+        keyspace: KeyspaceId<K, M>,
+        key: &K,
+    ) -> Result<Option<Arc<M::Value>>>
+    where
+        K: OrderedCodec + 'static,
+        M: Merge,
+        M::Value: Codec + Send + Sync + 'static,
+    {
+        let row = self.shared_row(keyspace, key, 0, |v| Some(Arc::new(v.into_owned()) as Row))?;
+        Ok(row.map(|row| {
+            row.downcast::<M::Value>()
+                .expect("keyspace id reused with a different type")
+        }))
+    }
+
+    /// [`get_shared`](Self::get_shared) of what `make` makes of the
+    /// value, kept under `lens`: a number, not zero, that stands for
+    /// `make` and for nothing else in this store. Nothing is kept of a
+    /// value `make` turns down.
+    pub(crate) fn get_through<K, M>(
+        &self,
+        keyspace: KeyspaceId<K, M>,
+        key: &K,
+        lens: u32,
+        make: &dyn Fn(&M::Value) -> Option<Row>,
+    ) -> Result<Option<Row>>
+    where
+        K: OrderedCodec + 'static,
+        M: Merge,
+        M::Value: Codec + Send + Sync + 'static,
+    {
+        self.shared_row(keyspace, key, lens, |v| make(&v))
+    }
+
+    fn shared_row<K, M>(
+        &self,
+        keyspace: KeyspaceId<K, M>,
+        key: &K,
+        lens: u32,
+        make: impl FnOnce(Cow<'_, M::Value>) -> Option<Row>,
+    ) -> Result<Option<Row>>
+    where
+        K: OrderedCodec + 'static,
+        M: Merge,
+        M::Value: Codec + Send + Sync + 'static,
+    {
+        let ks = keyspace.raw();
+        let in_memory = || {
+            let trees = self.version.layers.iter().rev();
+            trees.filter_map(|layer| layer.trees.get(&ks)).any(|t| {
+                t.tree
+                    .downcast_ref::<Resident<K, M::Value>>()
+                    .expect("keyspace id reused with a different type")
+                    .get(key)
+                    .is_some()
+            })
+        };
+        if M::ADDITIVE || in_memory() {
+            return Ok(self.get(keyspace, key)?.and_then(make));
+        }
+        let mut tables = self.version.tables_for(ks).peekable();
+        if tables.peek().is_none() {
+            return Ok(None);
+        }
+        let mut probe = Vec::with_capacity(key.encode_ordered_size());
+        key.encode_ordered(&mut probe);
+        let cache = &self.store.cache;
+        for table in tables {
+            let Some((block, range, mut place)) = table.get_at(ks, &probe, cache)? else {
+                continue;
+            };
+            // the newest table that mentions the key decides
+            let Some(range) = range else {
+                return Ok(None);
+            };
+            place.lens = lens;
+            if let Some(row) = cache.row(place) {
+                return Ok(Some(row));
+            }
+            let value = M::decode_stored(&block[range], Trust::TABLE)
+                .map_err(|e| Error::corrupt(table.path(), 0, format!("keyspace {ks}: {e}")))?;
+            // what is made of a value is taken to be no larger than it
+            let bytes = value.resident_size();
+            let row = make(Cow::Owned(value));
+            if let Some(row) = &row {
+                cache.keep_row(place, row.clone(), bytes);
+            }
+            return Ok(row);
+        }
+        Ok(None)
     }
 
     /// A reader of `keyspace`'s values for keys asked in ascending order:
@@ -310,7 +414,7 @@ pub(crate) struct Lookup<'a, K, V> {
     pub(super) ks: u64,
     pub(super) probe: Vec<u8>,
     /// Reads a value as the keyspace's tables keep it.
-    pub(super) decode: fn(&[u8]) -> std::result::Result<V, DecodeError>,
+    pub(super) decode: fn(&[u8], Trust) -> std::result::Result<V, DecodeError>,
 }
 
 impl<'a, K: OrderedCodec, V: Codec + Clone> Lookup<'a, K, V> {
@@ -335,9 +439,12 @@ impl<'a, K: OrderedCodec, V: Codec + Clone> Lookup<'a, K, V> {
             if let Some((k, v)) = t.current()
                 && k == &self.probe[..]
             {
-                let v = v.map(self.decode).transpose().map_err(|e| {
-                    Error::corrupt(t.path(), 0, format!("keyspace {}: {e}", self.ks))
-                })?;
+                let v = v
+                    .map(|v| (self.decode)(v, Trust::TABLE))
+                    .transpose()
+                    .map_err(|e| {
+                        Error::corrupt(t.path(), 0, format!("keyspace {}: {e}", self.ks))
+                    })?;
                 return Ok(v.map(Cow::Owned));
             }
         }

@@ -67,8 +67,12 @@ where
     M::Value: Codec,
 {
     let total = match (
-        present.then(|| M::decode_stored(sum)).transpose()?,
-        amount.map(M::decode_stored).transpose()?,
+        present
+            .then(|| M::decode_stored(sum, Trust::TABLE))
+            .transpose()?,
+        amount
+            .map(|a| M::decode_stored(a, Trust::TABLE))
+            .transpose()?,
     ) {
         (Some(mut a), Some(b)) => {
             M::add(&mut a, &b);

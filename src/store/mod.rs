@@ -61,7 +61,7 @@ use crate::{
     dataflow::graph::{DEFAULT_GRAPH_RETAIN, Fingerprint},
     error::{Error, IoContext, Result},
     store::DurabilityPolicyCadence::Never,
-    store::codec::{Codec, DecodeError, OrderedCodec, ResidentSize},
+    store::codec::{Codec, DecodeError, OrderedCodec, ResidentSize, Trust},
     store::cursor::{Cursor, Source, empty_bounds},
     store::index::{
         Aux, EncodedBuilder, IndexKind, IndexedRun, LayerIndexes, Run, RunIndex, table_index,
@@ -69,7 +69,7 @@ use crate::{
     store::manifest::{Checkpoint, FORMAT, InstallError, MANIFEST_TMP, Manifest, Segment},
     store::merge::Merge,
     store::subscribe::{Publish, Senders, Subscription},
-    store::table::{BlockCache, DEFAULT_BLOCK_SIZE, Table, TableBuilder, TableCursor},
+    store::table::{BlockCache, DEFAULT_BLOCK_SIZE, Row, Table, TableBuilder, TableCursor},
     store::txn::{KeyspaceId, OverlayRun, TxState, WriteTx},
 };
 
@@ -228,7 +228,7 @@ impl Store {
             writer: Mutex::new(writer),
             active_snapshots: Mutex::new(BTreeMap::new()),
             keyspaces,
-            cache: BlockCache::new(opts.cache_size),
+            cache: BlockCache::with_rows(opts.cache_size, opts.row_cache_size),
             opts,
             tiers: Mutex::default(),
             replan_at: AtomicU64::new(u64::MAX),
@@ -284,6 +284,7 @@ impl Shared {
             memtable_bytes: version.resident_bytes,
             wal_bytes: self.wal_bytes.load(Relaxed),
             cache_bytes: self.cache.used(),
+            row_cache_bytes: self.cache.rows_used(),
             mapped_bytes: (version.tables.iter())
                 .filter(|t| t.is_mapped())
                 .map(|t| t.plain_bytes())

@@ -458,10 +458,7 @@ impl<K: Data, V: Data> KeyedOrigin<K, V> {
             let input = parent.get(g);
             g.unary(input, FilterMapValues { f: f2.clone() })
         });
-        let reader = Arc::new(FilterMappedReader {
-            parent: reader.clone(),
-            f,
-        });
+        let reader = Arc::new(FilterMappedReader::new(reader.clone(), f));
         Some(KeyedOrigin::register(mapped, changes, reader))
     }
 

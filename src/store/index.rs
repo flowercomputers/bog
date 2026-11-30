@@ -32,7 +32,7 @@ use crate::hash::Map;
 use crate::{
     error::{Error, Result},
     store::Resident,
-    store::codec::{Codec, DecodeError, OrderedCodec, decode_all_ordered},
+    store::codec::{Codec, DecodeError, OrderedCodec, Trust, decode_all_ordered_in},
     store::cursor::{Cursor, Source, empty_bounds},
     store::merge::Merge,
     store::table::{BlockCache, Table},
@@ -149,8 +149,10 @@ where
     I: RunIndex<K, M::Value>,
 {
     fn push(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<(), DecodeError> {
-        let k = decode_all_ordered::<K>(key)?;
-        let v = value.map(M::decode_stored).transpose()?;
+        let k = decode_all_ordered_in::<K>(key, Trust::TABLE)?;
+        let v = value
+            .map(|v| M::decode_stored(v, Trust::TABLE))
+            .transpose()?;
         self.0.push(&k, v.as_ref());
         Ok(())
     }
@@ -317,7 +319,7 @@ where
                 match table.get(*ks, &probe, cache)? {
                     None => Ok(None),
                     Some((block, range)) => range
-                        .map(|r| M::decode_stored(&block[r]))
+                        .map(|r| M::decode_stored(&block[r], Trust::TABLE))
                         .transpose()
                         .map(Some)
                         .map_err(|e| {

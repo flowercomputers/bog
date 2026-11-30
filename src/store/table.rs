@@ -1039,6 +1039,18 @@ impl Table {
         key: &[u8],
         cache: &BlockCache,
     ) -> Result<Option<(Block<'_>, Option<Range<usize>>)>> {
+        Ok(self.get_at(ks, key, cache)?.map(|(block, v, _)| (block, v)))
+    }
+
+    /// [`get`](Self::get), and the [place](RowPlace) of what it found:
+    /// the same for every read of the entry while the table lasts.
+    #[allow(clippy::type_complexity)]
+    pub fn get_at(
+        &self,
+        ks: u64,
+        key: &[u8],
+        cache: &BlockCache,
+    ) -> Result<Option<(Block<'_>, Option<Range<usize>>, RowPlace)>> {
         let Some(run) = self.index.get(&ks) else {
             return Ok(None);
         };
@@ -1071,7 +1083,7 @@ impl Table {
                 match cur[..].cmp(key) {
                     std::cmp::Ordering::Less => at = e.next,
                     std::cmp::Ordering::Equal => {
-                        found = Some(e.value);
+                        found = Some((e.value, at));
                         break;
                     }
                     std::cmp::Ordering::Greater => break,
@@ -1079,7 +1091,15 @@ impl Table {
             }
         }
         cache.probed(found.is_some());
-        Ok(found.map(|v| (block, v)))
+        Ok(found.map(|(v, at)| {
+            let place = RowPlace {
+                table: self.number,
+                block: handle.offset,
+                at: at as u32,
+                lens: 0,
+            };
+            (block, v, place)
+        }))
     }
 
     fn bad_entry(&self, handle: &BlockHandle, at: usize) -> Error {
@@ -1421,28 +1441,55 @@ impl<'a> TableCursor<'a> {
     }
 }
 
-/// Verified data blocks shared across every table in a store, bounded by
-/// total bytes.
+/// What a [`Clock`] holds things by: the table they are of, and where.
+pub(crate) trait Place: Copy + Eq + std::hash::Hash + Send + Sync {
+    /// The number of the table this is a place in.
+    fn table(&self) -> u64;
+}
+
+/// A block: its table's number and its offset there.
+impl Place for (u64, u64) {
+    fn table(&self) -> u64 {
+        self.0
+    }
+}
+
+/// A value in a table: the table's number, its block's offset, and where
+/// in the block's entries the value begins. `lens` is zero for the value
+/// as it is stored, and otherwise names what a reader made of it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct RowPlace {
+    table: u64,
+    block: u64,
+    at: u32,
+    pub(crate) lens: u32,
+}
+
+impl Place for RowPlace {
+    fn table(&self) -> u64 {
+        self.table
+    }
+}
+
+/// What tables hold, kept by where it is and bounded by total bytes.
 ///
-/// The blocks are in one lock-free map, so a hit takes no lock and
-/// writes nothing another reader's hit reads, but the block's own
+/// The values are in one lock-free map, so a hit takes no lock and
+/// writes nothing another reader's hit reads, but the value's own
 /// reference count and, the first time, its flag. Eviction is CLOCK,
-/// kept apart from the map: blocks wait in arrival order, and one
+/// kept apart from the map: values wait in arrival order, and one
 /// reaching the front is dropped unless it was read since it arrived or
 /// was last spared. A block read once, as a scan reads it, therefore
 /// leaves before one that point reads keep returning to. The line is
 /// split over shards by key, each with an equal part of the budget and
 /// a lock that only misses take.
 ///
-/// A block dropped from the map is freed once no reader can still be
+/// A value dropped from the map is freed once no reader can still be
 /// looking at it, which may be a little after it stops being counted.
-pub(crate) struct BlockCache {
-    /// (table number, block offset) -> block
-    blocks: papaya::HashMap<(u64, u64), Cached, Fixed>,
-    shards: Box<[Shard]>,
+struct Clock<K, V> {
+    map: papaya::HashMap<K, Cached<V>, Fixed>,
+    shards: Box<[Shard<K>]>,
     /// What each shard may hold, in bytes.
     shard_capacity: usize,
-    counters: Box<[Counters]>,
 }
 
 /// A shard is not made smaller than this, so that a small cache keeps
@@ -1451,23 +1498,150 @@ pub(crate) struct BlockCache {
 const MIN_SHARD_BYTES: usize = 4 << 20;
 const MAX_SHARDS: usize = 64;
 
-struct Cached {
-    block: Arc<[u8]>,
+struct Cached<V> {
+    value: V,
+    /// What it counts for against the budget.
+    bytes: usize,
     /// Read since it arrived or was last spared.
     used: AtomicBool,
 }
 
 /// Aligned so one shard's lock shares no cache line with the next's.
 #[repr(align(128))]
-#[derive(Default)]
-struct Shard(Mutex<Clock>);
+struct Shard<K>(Mutex<Line<K>>);
 
-/// The blocks of one shard: exactly those of its keys in the map.
-#[derive(Default)]
-struct Clock {
+/// The values of one shard: exactly those of its keys in the map.
+struct Line<K> {
     used: usize,
     /// In arrival order, those spared moved to the back.
-    line: VecDeque<(u64, u64)>,
+    line: VecDeque<K>,
+}
+
+impl<K: Place, V: Clone + Send + Sync> Clock<K, V> {
+    fn new(capacity: usize) -> Self {
+        let shards = (capacity / MIN_SHARD_BYTES).clamp(1, MAX_SHARDS);
+        // a power of two, so a shard is picked by the hash's top bits
+        let shards = 1 << shards.ilog2();
+        let shard = || {
+            Shard(Mutex::new(Line {
+                used: 0,
+                line: VecDeque::new(),
+            }))
+        };
+        Clock {
+            map: papaya::HashMap::with_hasher(Fixed),
+            shards: (0..shards).map(|_| shard()).collect(),
+            shard_capacity: capacity / shards,
+        }
+    }
+
+    fn shard(&self, key: &K) -> MutexGuard<'_, Line<K>> {
+        let bits = self.shards.len().trailing_zeros();
+        // the shift is at least 58, since there are at most 64 shards
+        let i = match bits {
+            0 => 0,
+            _ => Fixed.hash_one(key) >> (64 - bits),
+        };
+        // a shard is consistent between statements; a panic elsewhere
+        // while holding its lock leaves nothing half-done
+        let shard = &self.shards[i as usize];
+        shard.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn get(&self, key: &K) -> Option<V> {
+        let map = self.map.pin();
+        let cached = map.get(key)?;
+        // write only on the first read of a value, so a hot one's flag
+        // stays shared between cores
+        if !cached.used.load(Relaxed) {
+            cached.used.store(true, Relaxed);
+        }
+        Some(cached.value.clone())
+    }
+
+    /// Keep `value` at `key`, counting for `bytes`, in place of whatever
+    /// was there. Returns how many values were dropped to make room.
+    fn insert(&self, key: K, value: V, bytes: usize) -> u64 {
+        let map = self.map.pin();
+        // every change to the map is made under its key's shard, so the
+        // shard's line and total stay in step with it
+        let mut shard = self.shard(&key);
+        let shard = &mut *shard;
+        let cached = Cached {
+            value,
+            bytes,
+            used: AtomicBool::new(false),
+        };
+        shard.used += bytes;
+        match map.insert(key, cached) {
+            // it keeps the place in line the earlier insert took
+            Some(old) => shard.used -= old.bytes,
+            None => shard.line.push_back(key),
+        }
+        let mut evicted = 0;
+        while shard.used > self.shard_capacity {
+            let Some(front) = shard.line.pop_front() else {
+                break;
+            };
+            let cached = map.get(&front).expect("the line names cached values");
+            if cached.used.swap(false, Relaxed) {
+                shard.line.push_back(front);
+            } else {
+                shard.used -= cached.bytes;
+                map.remove(&front);
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
+    /// Drop everything of table `number`.
+    fn forget(&self, number: u64) {
+        let map = self.map.pin();
+        for shard in &self.shards {
+            let mut shard = shard.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let shard = &mut *shard;
+            let mut freed = 0;
+            shard.line.retain(|key| {
+                let keep = key.table() != number;
+                if !keep {
+                    let gone = map.remove(key).expect("the line names cached values");
+                    freed += gone.bytes;
+                }
+                keep
+            });
+            shard.used -= freed;
+        }
+    }
+
+    /// Bytes currently held.
+    fn used(&self) -> usize {
+        let used = |s: &Shard<K>| s.0.lock().unwrap_or_else(PoisonError::into_inner).used;
+        self.shards.iter().map(used).sum()
+    }
+}
+
+/// A decoded value, as whatever type its keyspace holds.
+pub(crate) type Row = Arc<dyn std::any::Any + Send + Sync>;
+
+/// What a store keeps of its tables in memory to save reading them
+/// again, each in a [`Clock`] of its own with its own budget:
+///
+/// - verified data blocks, as they are before compression, for the
+///   tables that are not served from a mapping;
+/// - decoded values, for readers that
+///   [share](crate::store::Snapshot::get_shared) them: a wide value read
+///   again and again is decoded once.
+///
+/// Both are kept by where in a table they are, and a table is never
+/// changed, so nothing here is ever out of date: it is dropped when it
+/// is not read, or when its table goes.
+pub(crate) struct BlockCache {
+    blocks: Clock<(u64, u64), Arc<[u8]>>,
+    rows: Clock<RowPlace, Row>,
+    /// Whether rows are kept at all.
+    keep_rows: bool,
+    counters: Box<[Counters]>,
 }
 
 /// One thread's counts, or a few threads': each thread adds to the set
@@ -1487,6 +1661,8 @@ struct Counters {
     evictions: AtomicU64,
     probes: AtomicU64,
     probe_misses: AtomicU64,
+    row_hits: AtomicU64,
+    row_misses: AtomicU64,
 }
 
 const COUNTER_SETS: usize = 64;
@@ -1501,29 +1677,21 @@ fn counter_set() -> usize {
 }
 
 impl BlockCache {
+    /// A cache of `capacity` bytes of blocks and no rows.
+    #[cfg(test)]
     pub fn new(capacity: usize) -> Self {
-        let shards = (capacity / MIN_SHARD_BYTES).clamp(1, MAX_SHARDS);
-        // a power of two, so a shard is picked by the hash's top bits
-        let shards = 1 << shards.ilog2();
-        BlockCache {
-            blocks: papaya::HashMap::with_hasher(Fixed),
-            shards: (0..shards).map(|_| Shard::default()).collect(),
-            shard_capacity: capacity / shards,
-            counters: (0..COUNTER_SETS).map(|_| Counters::default()).collect(),
-        }
+        Self::with_rows(capacity, 0)
     }
 
-    fn shard(&self, key: (u64, u64)) -> MutexGuard<'_, Clock> {
-        let bits = self.shards.len().trailing_zeros();
-        // the shift is at least 58, since there are at most 64 shards
-        let i = match bits {
-            0 => 0,
-            _ => Fixed.hash_one(key) >> (64 - bits),
-        };
-        // a shard is consistent between statements; a panic elsewhere
-        // while holding its lock leaves nothing half-done
-        let shard = &self.shards[i as usize];
-        shard.0.lock().unwrap_or_else(PoisonError::into_inner)
+    /// A cache of `capacity` bytes of blocks and `rows` bytes of decoded
+    /// values.
+    pub fn with_rows(capacity: usize, rows: usize) -> Self {
+        BlockCache {
+            blocks: Clock::new(capacity),
+            rows: Clock::new(rows),
+            keep_rows: rows > 0,
+            counters: (0..COUNTER_SETS).map(|_| Counters::default()).collect(),
+        }
     }
 
     fn counters(&self) -> &Counters {
@@ -1535,52 +1703,38 @@ impl BlockCache {
         key: (u64, u64),
         load: impl FnOnce() -> Result<Arc<[u8]>>,
     ) -> Result<Arc<[u8]>> {
-        let blocks = self.blocks.pin();
-        if let Some(cached) = blocks.get(&key) {
-            // write only on the first read of a block, so a hot block's
-            // flag stays shared between cores
-            if !cached.used.load(Relaxed) {
-                cached.used.store(true, Relaxed);
-            }
+        if let Some(block) = self.blocks.get(&key) {
             self.counters().hits.fetch_add(1, Relaxed);
-            return Ok(cached.block.clone());
+            return Ok(block);
         }
-
         // read with no lock held; a racing reader may load the same
         // block, and the later insert simply replaces the earlier one
         let block = load()?;
         self.counters().misses.fetch_add(1, Relaxed);
-
-        // every change to the map is made under its key's shard, so the
-        // shard's line and total stay in step with it
-        let mut shard = self.shard(key);
-        let shard = &mut *shard;
-        let cached = Cached {
-            block: block.clone(),
-            used: AtomicBool::new(false),
-        };
-        shard.used += block.len();
-        match blocks.insert(key, cached) {
-            // it keeps the place in line the earlier insert took
-            Some(old) => shard.used -= old.block.len(),
-            None => shard.line.push_back(key),
-        }
-        let mut evicted = 0;
-        while shard.used > self.shard_capacity {
-            let Some(front) = shard.line.pop_front() else {
-                break;
-            };
-            let cached = blocks.get(&front).expect("the line names cached blocks");
-            if cached.used.swap(false, Relaxed) {
-                shard.line.push_back(front);
-            } else {
-                shard.used -= cached.block.len();
-                blocks.remove(&front);
-                evicted += 1;
-            }
-        }
+        let evicted = self.blocks.insert(key, block.clone(), block.len());
         self.counters().evictions.fetch_add(evicted, Relaxed);
         Ok(block)
+    }
+
+    /// The decoded value kept for `place`, if there is one.
+    pub fn row(&self, place: RowPlace) -> Option<Row> {
+        if !self.keep_rows {
+            return None;
+        }
+        let row = self.rows.get(&place);
+        let counters = self.counters();
+        match row {
+            Some(_) => counters.row_hits.fetch_add(1, Relaxed),
+            None => counters.row_misses.fetch_add(1, Relaxed),
+        };
+        row
+    }
+
+    /// Keep `row`, the decoded value at `place`, counting for `bytes`.
+    pub fn keep_row(&self, place: RowPlace, row: Row, bytes: usize) {
+        if self.keep_rows {
+            self.rows.insert(place, row, bytes);
+        }
     }
 
     /// Count a scan of one group that a table's filter kept out of it.
@@ -1598,29 +1752,26 @@ impl BlockCache {
         }
     }
 
-    /// Drop every cached block of table `number`, which no longer exists.
+    /// Drop everything kept of table `number`, which no longer exists.
     pub fn forget(&self, number: u64) {
-        let blocks = self.blocks.pin();
-        for shard in &self.shards {
-            let mut shard = shard.0.lock().unwrap_or_else(PoisonError::into_inner);
-            let shard = &mut *shard;
-            let mut freed = 0;
-            shard.line.retain(|key| {
-                let keep = key.0 != number;
-                if !keep {
-                    let gone = blocks.remove(key).expect("the line names cached blocks");
-                    freed += gone.block.len();
-                }
-                keep
-            });
-            shard.used -= freed;
-        }
+        self.blocks.forget(number);
+        self.rows.forget(number);
+    }
+
+    /// Drop the blocks kept of table `number`, which is now served from
+    /// a mapping. Its decoded values are as good as they were.
+    pub fn forget_blocks(&self, number: u64) {
+        self.blocks.forget(number);
     }
 
     /// Bytes of blocks currently cached.
     pub fn used(&self) -> usize {
-        let used = |s: &Shard| s.0.lock().unwrap_or_else(PoisonError::into_inner).used;
-        self.shards.iter().map(used).sum()
+        self.blocks.used()
+    }
+
+    /// Bytes of decoded values currently kept, as estimated.
+    pub fn rows_used(&self) -> usize {
+        self.rows.used()
     }
 
     pub fn read_stats(&self) -> ReadStats {
@@ -1635,6 +1786,8 @@ impl BlockCache {
             cache_evictions: sum(|c| &c.evictions),
             table_probes: sum(|c| &c.probes),
             table_probe_misses: sum(|c| &c.probe_misses),
+            row_hits: sum(|c| &c.row_hits),
+            row_misses: sum(|c| &c.row_misses),
         }
     }
 
@@ -1796,9 +1949,9 @@ mod tests {
     fn a_large_cache_is_sharded_and_stays_in_budget_under_threads() {
         let capacity = 64 << 20;
         let cache = BlockCache::new(capacity);
-        assert_eq!(cache.shards.len(), 16);
-        assert_eq!(BlockCache::new(1 << 40).shards.len(), MAX_SHARDS);
-        assert_eq!(BlockCache::new(0).shards.len(), 1);
+        assert_eq!(cache.blocks.shards.len(), 16);
+        assert_eq!(BlockCache::new(1 << 40).blocks.shards.len(), MAX_SHARDS);
+        assert_eq!(BlockCache::new(0).blocks.shards.len(), 1);
 
         // four times the budget, read by eight threads at once
         let blocks = (4 * capacity / (64 << 10)) as u64;
@@ -1822,7 +1975,7 @@ mod tests {
         cache.forget(0);
         cache.forget(1);
         assert_eq!(cache.used(), 0);
-        assert!(cache.blocks.pin().is_empty());
+        assert!(cache.blocks.map.pin().is_empty());
     }
 
     #[test]

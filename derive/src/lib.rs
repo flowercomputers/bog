@@ -134,11 +134,11 @@ pub fn derive_codec(input: TokenStream) -> TokenStream {
             // a struct encodes as its fields, one after another
             layout = quote! { #( <#types as #codec::Layout>::layout(__l); )* };
             decode = quote! {
-                #( let #names = <#types as #codec::Codec>::decode(__input)?; )*
+                #( let #names = <#types as #codec::Codec>::decode_in(__input, __trust)?; )*
                 ::std::result::Result::Ok(Self #ctor)
             };
             decode_ordered = quote! {
-                #( let #names = <#types as #codec::OrderedCodec>::decode_ordered(__input)?; )*
+                #( let #names = <#types as #codec::OrderedCodec>::decode_ordered_in(__input, __trust)?; )*
                 ::std::result::Result::Ok(Self #ctor)
             };
         }
@@ -179,13 +179,13 @@ pub fn derive_codec(input: TokenStream) -> TokenStream {
                     Self::#vname #pattern => ::std::mem::size_of::<Self>() #( + #codec::heap_size(#names) )*,
                 });
                 dec_arms.extend(quote! {
-                    #tag => { #( let #names = <#types as #codec::Codec>::decode(__input)?; )* ::std::result::Result::Ok(Self::#vname #ctor) }
+                    #tag => { #( let #names = <#types as #codec::Codec>::decode_in(__input, __trust)?; )* ::std::result::Result::Ok(Self::#vname #ctor) }
                 });
                 variants.extend(quote! {
                     __l.group("variant", |__l| { #( <#types as #codec::Layout>::layout(__l); )* });
                 });
                 dec_ord_arms.extend(quote! {
-                    #tag => { #( let #names = <#types as #codec::OrderedCodec>::decode_ordered(__input)?; )* ::std::result::Result::Ok(Self::#vname #ctor) }
+                    #tag => { #( let #names = <#types as #codec::OrderedCodec>::decode_ordered_in(__input, __trust)?; )* ::std::result::Result::Ok(Self::#vname #ctor) }
                 });
             }
             let what = name.to_string();
@@ -227,6 +227,10 @@ pub fn derive_codec(input: TokenStream) -> TokenStream {
                 #encode
             }
             fn decode(__input: &mut &[u8]) -> #codec::Result<Self> {
+                <Self as #codec::Codec>::decode_in(__input, #codec::Trust::CHECKED)
+            }
+            #[allow(unused_variables)]
+            fn decode_in(__input: &mut &[u8], __trust: #codec::Trust) -> #codec::Result<Self> {
                 #decode
             }
             fn encode_size(&self) -> usize {
@@ -238,6 +242,10 @@ pub fn derive_codec(input: TokenStream) -> TokenStream {
                 #encode_ordered
             }
             fn decode_ordered(__input: &mut &[u8]) -> #codec::Result<Self> {
+                <Self as #codec::OrderedCodec>::decode_ordered_in(__input, #codec::Trust::CHECKED)
+            }
+            #[allow(unused_variables)]
+            fn decode_ordered_in(__input: &mut &[u8], __trust: #codec::Trust) -> #codec::Result<Self> {
                 #decode_ordered
             }
             fn encode_ordered_size(&self) -> usize {

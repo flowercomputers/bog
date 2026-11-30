@@ -96,6 +96,14 @@ impl StoreBuilder {
         self
     }
 
+    /// Bytes of decoded values to keep for
+    /// [shared reads](crate::store::Snapshot::get_shared). Defaults to
+    /// 32 MiB; zero keeps none.
+    pub fn row_cache_size(mut self, bytes: usize) -> Self {
+        self.opts.row_cache_size = bytes;
+        self
+    }
+
     /// Bytes of checkpoint blocks to keep in memory. Defaults to 32 MiB.
     pub fn cache_size(mut self, bytes: usize) -> Self {
         self.opts.cache_size = bytes;
