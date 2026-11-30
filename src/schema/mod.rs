@@ -37,6 +37,9 @@
 //! [`OrderedView`], [`ValueView`], [`SearchView`]), and the database
 //! ([`Db`]).
 //!
+//! The combinators are listed, with recipes, in
+//! [`guide::operators`](crate::guide::operators).
+//!
 //! # How it maps onto the graph
 //!
 //! A source is a stored keyspace and a graph source node. A linear chain

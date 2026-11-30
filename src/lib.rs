@@ -7,6 +7,9 @@
 //! The [`schema`] module is the front door: declare sources and views as
 //! the fields of one struct, define the views as dataflow over typed
 //! streams, and write and read through the struct's generated faces.
+//! [`guide::operators`] lists every combinator with what it keeps and
+//! has recipes for counts, joins and top-k; [`guide::operating`] covers
+//! running a store: schema changes, memory, checkpoints, async.
 //!
 //! Bottom up:
 //!
@@ -77,6 +80,14 @@ pub mod schema;
 pub use schema::*;
 
 pub mod constraints;
+
+/// Guides: pages of documentation with no items of their own.
+pub mod guide {
+    #[doc = include_str!("../docs/operators.md")]
+    pub mod operators {}
+    #[doc = include_str!("../docs/operating.md")]
+    pub mod operating {}
+}
 
 pub mod search;
 
