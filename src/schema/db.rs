@@ -76,6 +76,14 @@ impl<S: Declare> DbBuilder<S> {
         self
     }
 
+    /// Refuse to open a store that holds a source the schema no longer
+    /// has, instead of dropping the source's rows. See
+    /// [`StoreBuilder::keep_unregistered`].
+    pub fn keep_unregistered(mut self) -> Self {
+        self.store = self.store.keep_unregistered();
+        self
+    }
+
     /// A version mixed into the graph's fingerprint. Derived state is
     /// rebuilt when the graph's shape changes; bump the version to
     /// rebuild it when only a closure's body did.

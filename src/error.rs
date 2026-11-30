@@ -49,7 +49,10 @@ pub enum Error {
         recorded: (String, String),
         registered: (&'static str, &'static str),
     },
-    /// The store holds data for a keyspace that was not registered.
+    /// The store holds data for a keyspace that was not registered, and
+    /// was opened with
+    /// [`keep_unregistered`](crate::store::StoreBuilder::keep_unregistered),
+    /// or holds it without a record of it.
     UnknownKeyspace(u64),
     /// A write transaction outgrew its memory limit and was killed.
     OutOfMemory(OutOfMemory),

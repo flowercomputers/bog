@@ -360,10 +360,76 @@ fn keyspaces_must_be_registered_with_their_written_types() {
         .build();
     assert!(matches!(other, Err(Error::KeyspaceLayout { id: 3, .. })));
 
-    let missing = StoreBuilder::new(DurabilityPolicy::RELAXED)
-        .dir(&dir)
-        .build();
-    assert!(matches!(missing, Err(Error::UnknownKeyspace(3))));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_unregistered_keyspace_is_dropped_unless_that_is_refused() {
+    const OTHER: KeyspaceId<u8, i64> = KeyspaceId::new(4);
+    let dir = tmpdir("unregistered");
+    let build = |f: fn(StoreBuilder) -> StoreBuilder| {
+        f(StoreBuilder::new(DurabilityPolicy::RELAXED).dir(&dir)).build()
+    };
+    let other = |store: &Store, k: u8| store.snapshot().get(OTHER, &k).unwrap().map(|v| *v);
+    {
+        // one row of each keyspace in a table, one in the WAL
+        let store = build(|b| b.keyspace(KS).keyspace(OTHER)).unwrap();
+        for k in [1, 2] {
+            let mut tx = store.begin().unwrap();
+            tx.keyspace(KS).absorb(k, Change::Insert(10)).unwrap();
+            tx.keyspace(OTHER).absorb(k, Change::Insert(20)).unwrap();
+            store.finish(tx).unwrap();
+            if k == 1 {
+                store.checkpoint().unwrap();
+            }
+        }
+    }
+    // refused: the store does not open, and is as it was
+    for _ in 0..2 {
+        let kept = build(|b| b.keyspace(OTHER).keep_unregistered());
+        assert!(matches!(kept, Err(Error::UnknownKeyspace(3))));
+    }
+    {
+        let store = build(|b| b.keyspace(KS).keyspace(OTHER).keep_unregistered()).unwrap();
+        assert_eq!((read(&store, 1), read(&store, 2)), (Some(10), Some(10)));
+    }
+    // by default it goes, and what is registered stays
+    {
+        let store = build(|b| b.keyspace(OTHER)).unwrap();
+        assert_eq!((other(&store, 1), other(&store, 2)), (Some(20), Some(20)));
+        let m = manifest_of(&dir);
+        assert!(!m.keyspaces.contains_key(&3) && !m.layouts.contains_key(&3));
+        // and stays gone through the store's upkeep
+        store.checkpoint().unwrap();
+        store.compact().unwrap();
+    }
+    // nothing is left to refuse
+    drop(build(|b| b.keyspace(OTHER).keep_unregistered()).unwrap());
+    // registered again, as another type even, it is new and empty
+    {
+        const AGAIN: KeyspaceId<u8, (i64, i64)> = KeyspaceId::new(3);
+        let store = build(|b| b.keyspace(AGAIN).keyspace(OTHER)).unwrap();
+        assert!(store.snapshot().range(AGAIN, ..).next().is_none());
+        let mut tx = store.begin().unwrap();
+        tx.keyspace(AGAIN)
+            .absorb(1, Change::Insert((1, 2)))
+            .unwrap();
+        store.finish(tx).unwrap();
+    }
+    let store = build(|b| {
+        b.keyspace(KeyspaceId::<u8, (i64, i64)>::new(3))
+            .keyspace(OTHER)
+    })
+    .unwrap();
+    let again = store.snapshot();
+    let rows: Vec<_> = again
+        .range(KeyspaceId::<u8, (i64, i64)>::new(3), ..)
+        .map(|r| r.map(|(k, v)| (*k, *v)).unwrap())
+        .collect();
+    assert_eq!(rows, [(1, (1, 2))]);
+    assert_eq!(other(&store, 2), Some(20));
+    drop(again);
+    drop(store);
     fs::remove_dir_all(&dir).unwrap();
 }
 

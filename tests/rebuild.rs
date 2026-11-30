@@ -79,3 +79,83 @@ fn a_wide_fan_out_rebuilds_within_the_transaction_limit() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+mod removed {
+    //! A table taken out of a schema is dropped at the next open, with
+    //! the views over it, unless the open refuses to.
+
+    use bog::schema::{Declare, MapView, Schema, Table};
+
+    #[derive(Schema)]
+    pub struct Before {
+        pub users: Table<u32, String>,
+        pub notes: Table<u32, String>,
+        #[view]
+        pub by_name: MapView<String, String>,
+        #[view]
+        pub note_count: bog::schema::ValueView<i64>,
+    }
+
+    impl Declare for Before {
+        fn declare(b: &mut BeforeBuilder) {
+            b.by_name.define(&b.users.unique_key(|name| name.clone()));
+            b.note_count.define(&b.notes.count());
+        }
+    }
+
+    /// `Before` without its notes.
+    #[derive(Schema)]
+    pub struct After {
+        pub users: Table<u32, String>,
+        #[view]
+        pub by_name: MapView<String, String>,
+    }
+
+    impl Declare for After {
+        fn declare(b: &mut AfterBuilder) {
+            b.by_name.define(&b.users.unique_key(|name| name.clone()));
+        }
+    }
+}
+
+#[test]
+fn a_table_removed_from_the_schema_is_dropped_at_open() {
+    use removed::{After, Before};
+    let dir = std::env::temp_dir().join(format!("bog-removed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    {
+        let db = Before::open(&dir).build().unwrap();
+        db.write(|tx| {
+            tx.users.upsert(1, "ann".into())?;
+            tx.notes.upsert(1, "hello".into())
+        })
+        .unwrap();
+        db.store().checkpoint().unwrap();
+        db.write(|tx| tx.notes.upsert(2, "again".into())).unwrap();
+    }
+    // refused, the store stays as it was
+    let kept = After::open(&dir).keep_unregistered().build();
+    assert!(matches!(kept, Err(bog::Error::UnknownKeyspace(_))));
+    {
+        let db = Before::open(&dir).build().unwrap();
+        assert_eq!(db.read(|r| r.note_count.get().unwrap()), Some(2));
+    }
+    // by default the notes go, and the rest is rebuilt and reads as before
+    {
+        let db = After::open(&dir).build().unwrap();
+        db.read(|r| {
+            assert_eq!(r.users.get(&1).unwrap().as_deref(), Some("ann"));
+            assert!(r.by_name.contains(&"ann".to_string()).unwrap());
+        });
+    }
+    drop(After::open(&dir).keep_unregistered().build().unwrap());
+    // put back, the table is empty
+    let db = Before::open(&dir).build().unwrap();
+    db.read(|r| {
+        assert_eq!(r.notes.iter().count(), 0);
+        assert_eq!(r.note_count.get().unwrap(), None);
+        assert_eq!(r.users.get(&1).unwrap().as_deref(), Some("ann"));
+    });
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

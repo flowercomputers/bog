@@ -116,10 +116,11 @@ impl Store {
         Ok(Some(epoch))
     }
 
-    /// Bring derived state in line with graph fingerprint `fp`, at open.
-    /// If it was recorded under another, truncate the derived and
-    /// `dropped` keyspaces and rebuild the derived ones with `replay`,
-    /// then record `fp`. Until it is recorded, every open rebuilds.
+    /// Bring derived state in line with graph fingerprint `fp`, at open,
+    /// and empty and forget the `dropped` keyspaces. If derived state was
+    /// recorded under another fingerprint, truncate the derived keyspaces
+    /// too and rebuild them with `replay`, then record `fp`. Until it is
+    /// recorded, every open rebuilds.
     pub(super) fn reconcile_graph(
         &self,
         fp: u64,
@@ -127,19 +128,19 @@ impl Store {
         replay: Option<&mut Replay<'_>>,
     ) -> Result<()> {
         let mut w = self.lock_writer();
-        if w.manifest.graph == Some(fp) {
-            debug_assert!(
-                dropped.is_empty(),
-                "dropping a keyspace changes the fingerprint"
-            );
+        // dropping a derived keyspace changes the fingerprint; dropping
+        // a base one need not, and then nothing is rebuilt
+        let same = w.manifest.graph == Some(fp);
+        if same && dropped.is_empty() {
             return Ok(());
         }
-        let derived: Vec<u64> = self
-            .keyspaces
-            .iter()
-            .filter(|(_, d)| d.derived)
-            .map(|(id, _)| *id)
-            .collect();
+        let derived: Vec<u64> = match same {
+            true => Vec::new(),
+            false => {
+                let derived = self.keyspaces.iter().filter(|(_, d)| d.derived);
+                derived.map(|(id, _)| *id).collect()
+            }
+        };
         // with no commits yet there is nothing to rebuild from
         let rebuild = self.current.load().epoch > 0 && !derived.is_empty();
         if rebuild || !dropped.is_empty() {
@@ -192,6 +193,7 @@ impl Shared {
         }
         for id in dropped {
             next.keyspaces.remove(id);
+            next.layouts.remove(id);
             next.derived.remove(id);
         }
         next.graph = None;

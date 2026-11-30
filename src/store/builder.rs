@@ -9,6 +9,7 @@ pub struct StoreBuilder {
     pub(super) opts: StoreOptions,
     pub(super) graph: u64,
     pub(super) adopt_layouts: bool,
+    pub(super) keep_unregistered: bool,
 }
 
 impl StoreBuilder {
@@ -22,7 +23,23 @@ impl StoreBuilder {
             opts: StoreOptions::default(),
             graph: 0,
             adopt_layouts: false,
+            keep_unregistered: false,
         }
+    }
+
+    /// Fail with [`Error::UnknownKeyspace`] where the store holds a base
+    /// keyspace that is not registered, instead of dropping it.
+    ///
+    /// By default opening a store makes it hold what is registered: a
+    /// keyspace no longer registered is emptied and forgotten, which is
+    /// how a table is removed from a schema. That cannot be undone, and
+    /// a keyspace left out by mistake goes the same way; set this where
+    /// that matters more than the convenience. A keyspace is known by
+    /// its id, which a schema makes from its field's name: a renamed
+    /// table is a new, empty one, and the old one is dropped.
+    pub fn keep_unregistered(mut self) -> Self {
+        self.keep_unregistered = true;
+        self
     }
 
     /// Open even where a keyspace's registered [layout](codec::Layout)
@@ -127,8 +144,8 @@ impl StoreBuilder {
     /// keyspaces, than it last recorded, every derived keyspace is
     /// truncated and rebuilt; see [`build_with`](Self::build_with).
     ///
-    /// A derived keyspace that is no longer declared is dropped, where an
-    /// undeclared base keyspace is an error.
+    /// A derived keyspace that is no longer declared is dropped, whether
+    /// or not [`keep_unregistered`](Self::keep_unregistered) is set.
     pub fn derived<K, M>(self, id: KeyspaceId<K, M>) -> Self
     where
         K: OrderedCodec + Clone + Send + Sync + 'static,
@@ -248,6 +265,7 @@ impl StoreBuilder {
             opts,
             graph,
             adopt_layouts,
+            keep_unregistered,
         } = self;
         dp.validate().map_err(Error::Policy)?;
         let opts = opts.resolved();
@@ -331,13 +349,16 @@ impl StoreBuilder {
                 }
             }
         }
-        // derived keyspaces nobody declares any more; their data is ignored
-        // until the rebuild truncates them
+        // keyspaces nobody registers any more; their data is ignored
+        // until they are truncated. A derived one always goes: it is the
+        // graph's to keep or not. A base one goes unless that was refused,
+        // and is then an error where a table or the WAL still holds it.
         let dropped: BTreeSet<u64> = m
-            .derived
-            .iter()
+            .keyspaces
+            .keys()
             .copied()
             .filter(|id| !keyspaces.contains_key(id))
+            .filter(|id| !keep_unregistered || m.derived.contains(id))
             .collect();
         sweep_orphans(&dir, &m)?;
         let tables = open_tables(&dir, &m, &keyspaces, &dropped)?;
@@ -395,11 +416,12 @@ impl StoreBuilder {
         m.layouts.retain(|id, _| dropped.contains(id));
         m.layouts
             .extend(keyspaces.iter().map(|(id, d)| (*id, d.layout)));
+        let dropped_derived = dropped.iter().copied().filter(|id| m.derived.contains(id));
         m.derived = keyspaces
             .iter()
             .filter(|(_, d)| d.derived)
             .map(|(id, _)| *id)
-            .chain(dropped.iter().copied())
+            .chain(dropped_derived)
             .collect();
         manifest::stage(&dir, &m).ctx("writing manifest in", &dir)?;
         manifest::install(&dir).map_err(|e| match e {
