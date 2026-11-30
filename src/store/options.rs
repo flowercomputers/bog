@@ -191,6 +191,25 @@ impl MemoryStats {
     }
 }
 
+/// What reads have cost since the store was opened; see
+/// [`Store::read_stats`](crate::store::Shared::read_stats).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadStats {
+    /// Block reads served from the cache.
+    pub cache_hits: u64,
+    /// Block reads that went to disk. Compaction reads past the cache
+    /// and is not counted.
+    pub cache_misses: u64,
+    /// Blocks dropped from the cache to stay within its size.
+    pub cache_evictions: u64,
+    /// Point reads that searched a table's block: each one a block read
+    /// counted above.
+    pub table_probes: u64,
+    /// Of those, the ones whose block did not hold the key: what a
+    /// filter per table would save.
+    pub table_probe_misses: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum DurabilityPolicyCadence {
     Never,

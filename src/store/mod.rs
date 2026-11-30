@@ -256,6 +256,13 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// What reads have cost since the store was opened: block cache hits,
+    /// misses and evictions, and how many point reads searched a table
+    /// in vain. The counts only grow.
+    pub fn read_stats(&self) -> ReadStats {
+        self.cache.read_stats()
+    }
+
     pub fn stats(&self) -> MemoryStats {
         let version = self.current.load();
         MemoryStats {

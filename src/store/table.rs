@@ -25,18 +25,22 @@
 //! verified whenever they are read from disk.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{HashMap, VecDeque},
     fs::{File, OpenOptions},
+    hash::{BuildHasher, Hasher},
     io::{BufWriter, Write},
     ops::Range,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
+    },
 };
 
 use crate::{
     error::{Error, IoContext, Result},
-    store::index::TableIndexes,
+    store::{index::TableIndexes, options::ReadStats},
 };
 
 const MAGIC: &[u8; 8] = b"bogsst\0\0";
@@ -442,16 +446,21 @@ impl Table {
         };
         let block = self.block(handle, Some(cache))?;
         let mut at = 0;
+        let mut found = None;
         while let Some((k, v, next)) =
             entry_at(&block, at).map_err(|o| self.bad_entry(handle, o))?
         {
             match block[k].cmp(key) {
                 std::cmp::Ordering::Less => at = next,
-                std::cmp::Ordering::Equal => return Ok(Some((block.clone(), v))),
+                std::cmp::Ordering::Equal => {
+                    found = Some(v);
+                    break;
+                }
                 std::cmp::Ordering::Greater => break,
             }
         }
-        Ok(None)
+        cache.probed(found.is_some());
+        Ok(found.map(|v| (block, v)))
     }
 
     fn bad_entry(&self, handle: &BlockHandle, at: usize) -> Error {
@@ -672,36 +681,139 @@ impl<'a> TableCursor<'a> {
 }
 
 /// Verified data blocks shared across every table in a store, bounded by
-/// total bytes and evicted least recently used first.
+/// total bytes.
+///
+/// The blocks are in one lock-free map, so a hit takes no lock and
+/// writes nothing another reader's hit reads, but the block's own
+/// reference count and, the first time, its flag. Eviction is CLOCK,
+/// kept apart from the map: blocks wait in arrival order, and one
+/// reaching the front is dropped unless it was read since it arrived or
+/// was last spared. A block read once, as a scan reads it, therefore
+/// leaves before one that point reads keep returning to. The line is
+/// split over shards by key, each with an equal part of the budget and
+/// a lock that only misses take.
+///
+/// A block dropped from the map is freed once no reader can still be
+/// looking at it, which may be a little after it stops being counted.
 pub(crate) struct BlockCache {
-    capacity: usize,
-    inner: Mutex<CacheInner>,
+    /// (table number, block offset) -> block
+    blocks: papaya::HashMap<(u64, u64), Cached, BlockHash>,
+    shards: Box<[Shard]>,
+    /// What each shard may hold, in bytes.
+    shard_capacity: usize,
+    counters: Box<[Counters]>,
 }
 
+/// A shard is not made smaller than this, so that a small cache keeps
+/// its whole budget in one place and a large block does not fill a
+/// shard by itself.
+const MIN_SHARD_BYTES: usize = 4 << 20;
+const MAX_SHARDS: usize = 64;
+
+struct Cached {
+    block: Arc<[u8]>,
+    /// Read since it arrived or was last spared.
+    used: AtomicBool,
+}
+
+/// Aligned so one shard's lock shares no cache line with the next's.
+#[repr(align(128))]
 #[derive(Default)]
-struct CacheInner {
+struct Shard(Mutex<Clock>);
+
+/// The blocks of one shard: exactly those of its keys in the map.
+#[derive(Default)]
+struct Clock {
     used: usize,
-    tick: u64,
-    /// (table number, block offset) -> (block, last use)
-    blocks: HashMap<(u64, u64), (Arc<[u8]>, u64)>,
-    /// last use -> block key, oldest first
-    lru: BTreeMap<u64, (u64, u64)>,
-    /// Blocks read from disk, for tests.
-    loads: u64,
+    /// In arrival order, those spared moved to the back.
+    line: VecDeque<(u64, u64)>,
+}
+
+/// One thread's counts, or a few threads': each thread adds to the set
+/// it was dealt, so that counting a hit does not make readers share a
+/// cache line.
+#[repr(align(128))]
+#[derive(Default)]
+struct Counters {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evictions: AtomicU64,
+    probes: AtomicU64,
+    probe_misses: AtomicU64,
+}
+
+const COUNTER_SETS: usize = 64;
+
+/// The counter set this thread adds to.
+fn counter_set() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static SET: usize = NEXT.fetch_add(1, Relaxed) % COUNTER_SETS;
+    }
+    SET.with(|s| *s)
+}
+
+/// Hashes a block's key, two integers, with a multiply each: the keys
+/// are the store's own, so there is no flooding to defend against.
+#[derive(Clone, Copy, Default)]
+struct BlockHash;
+
+struct BlockHasher(u64);
+
+impl BuildHasher for BlockHash {
+    type Hasher = BlockHasher;
+    fn build_hasher(&self) -> BlockHasher {
+        BlockHasher(0)
+    }
+}
+
+impl Hasher for BlockHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.write_u64(*b as u64);
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(29) ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    fn finish(&self) -> u64 {
+        // offsets share their low bits and table numbers are small:
+        // fold the high bits, which the multiplies mixed, into the low
+        let h = self.0;
+        (h ^ (h >> 32)).wrapping_mul(0xD6E8_FEB8_6659_FD93)
+    }
 }
 
 impl BlockCache {
     pub fn new(capacity: usize) -> Self {
+        let shards = (capacity / MIN_SHARD_BYTES).clamp(1, MAX_SHARDS);
+        // a power of two, so a shard is picked by the hash's top bits
+        let shards = 1 << shards.ilog2();
         BlockCache {
-            capacity,
-            inner: Mutex::default(),
+            blocks: papaya::HashMap::with_hasher(BlockHash),
+            shards: (0..shards).map(|_| Shard::default()).collect(),
+            shard_capacity: capacity / shards,
+            counters: (0..COUNTER_SETS).map(|_| Counters::default()).collect(),
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, CacheInner> {
-        // the cache is consistent between statements; a panic elsewhere
-        // while holding it leaves nothing half-done
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    fn shard(&self, key: (u64, u64)) -> MutexGuard<'_, Clock> {
+        let bits = self.shards.len().trailing_zeros();
+        // the shift is at least 58, since there are at most 64 shards
+        let i = match bits {
+            0 => 0,
+            _ => BlockHash.hash_one(key) >> (64 - bits),
+        };
+        // a shard is consistent between statements; a panic elsewhere
+        // while holding its lock leaves nothing half-done
+        let shard = &self.shards[i as usize];
+        shard.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn counters(&self) -> &Counters {
+        &self.counters[counter_set()]
     }
 
     fn get_or_load(
@@ -709,70 +821,105 @@ impl BlockCache {
         key: (u64, u64),
         load: impl FnOnce() -> Result<Arc<[u8]>>,
     ) -> Result<Arc<[u8]>> {
-        {
-            let mut inner = self.lock();
-            let inner = &mut *inner;
-            inner.tick += 1;
-            if let Some((block, used)) = inner.blocks.get_mut(&key) {
-                inner.lru.remove(used);
-                *used = inner.tick;
-                inner.lru.insert(inner.tick, key);
-                return Ok(block.clone());
+        let blocks = self.blocks.pin();
+        if let Some(cached) = blocks.get(&key) {
+            // write only on the first read of a block, so a hot block's
+            // flag stays shared between cores
+            if !cached.used.load(Relaxed) {
+                cached.used.store(true, Relaxed);
             }
+            self.counters().hits.fetch_add(1, Relaxed);
+            return Ok(cached.block.clone());
         }
 
-        // read outside the lock; a racing reader may load the same block,
-        // and the later insert simply replaces the earlier one
+        // read with no lock held; a racing reader may load the same
+        // block, and the later insert simply replaces the earlier one
         let block = load()?;
+        self.counters().misses.fetch_add(1, Relaxed);
 
-        let mut inner = self.lock();
-        let inner = &mut *inner;
-        inner.loads += 1;
-        inner.tick += 1;
-        if let Some((old, used)) = inner.blocks.remove(&key) {
-            inner.lru.remove(&used);
-            inner.used -= old.len();
+        // every change to the map is made under its key's shard, so the
+        // shard's line and total stay in step with it
+        let mut shard = self.shard(key);
+        let shard = &mut *shard;
+        let cached = Cached {
+            block: block.clone(),
+            used: AtomicBool::new(false),
+        };
+        shard.used += block.len();
+        match blocks.insert(key, cached) {
+            // it keeps the place in line the earlier insert took
+            Some(old) => shard.used -= old.block.len(),
+            None => shard.line.push_back(key),
         }
-        inner.used += block.len();
-        inner.blocks.insert(key, (block.clone(), inner.tick));
-        inner.lru.insert(inner.tick, key);
-        while inner.used > self.capacity {
-            let Some((_, oldest)) = inner.lru.pop_first() else {
+        let mut evicted = 0;
+        while shard.used > self.shard_capacity {
+            let Some(front) = shard.line.pop_front() else {
                 break;
             };
-            let (evicted, _) = inner.blocks.remove(&oldest).expect("lru tracks blocks");
-            inner.used -= evicted.len();
+            let cached = blocks.get(&front).expect("the line names cached blocks");
+            if cached.used.swap(false, Relaxed) {
+                shard.line.push_back(front);
+            } else {
+                shard.used -= cached.block.len();
+                blocks.remove(&front);
+                evicted += 1;
+            }
         }
+        self.counters().evictions.fetch_add(evicted, Relaxed);
         Ok(block)
+    }
+
+    /// Count a point read that searched a block, and whether the block
+    /// held what it looked for.
+    fn probed(&self, found: bool) {
+        let counters = self.counters();
+        counters.probes.fetch_add(1, Relaxed);
+        if !found {
+            counters.probe_misses.fetch_add(1, Relaxed);
+        }
     }
 
     /// Drop every cached block of table `number`, which no longer exists.
     pub fn forget(&self, number: u64) {
-        let mut inner = self.lock();
-        let inner = &mut *inner;
-        let dead: Vec<_> = inner
-            .blocks
-            .iter()
-            .filter(|((n, _), _)| *n == number)
-            .map(|(k, (b, used))| (*k, b.len(), *used))
-            .collect();
-        for (key, len, used) in dead {
-            inner.blocks.remove(&key);
-            inner.lru.remove(&used);
-            inner.used -= len;
+        let blocks = self.blocks.pin();
+        for shard in &self.shards {
+            let mut shard = shard.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let shard = &mut *shard;
+            let mut freed = 0;
+            shard.line.retain(|key| {
+                let keep = key.0 != number;
+                if !keep {
+                    let gone = blocks.remove(key).expect("the line names cached blocks");
+                    freed += gone.block.len();
+                }
+                keep
+            });
+            shard.used -= freed;
         }
     }
 
     /// Bytes of blocks currently cached.
     pub fn used(&self) -> usize {
-        self.lock().used
+        let used = |s: &Shard| s.0.lock().unwrap_or_else(PoisonError::into_inner).used;
+        self.shards.iter().map(used).sum()
+    }
+
+    pub fn read_stats(&self) -> ReadStats {
+        let sum =
+            |f: fn(&Counters) -> &AtomicU64| self.counters.iter().map(|c| f(c).load(Relaxed)).sum();
+        ReadStats {
+            cache_hits: sum(|c| &c.hits),
+            cache_misses: sum(|c| &c.misses),
+            cache_evictions: sum(|c| &c.evictions),
+            table_probes: sum(|c| &c.probes),
+            table_probe_misses: sum(|c| &c.probe_misses),
+        }
     }
 
     /// (bytes cached, blocks read from disk so far)
     #[cfg(test)]
     pub fn stats(&self) -> (usize, u64) {
-        let inner = self.lock();
-        (inner.used, inner.loads)
+        (self.used(), self.read_stats().cache_misses)
     }
 }
 
@@ -878,6 +1025,98 @@ mod tests {
             assert!(t.get(1, &key(i), &small).unwrap().is_some());
             assert!(small.stats().0 <= DEFAULT_BLOCK_SIZE * 2);
         }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    fn block(len: usize) -> Arc<[u8]> {
+        vec![0u8; len].into()
+    }
+
+    /// Read block `i` of table 1, 100 bytes long; whether it was cached.
+    fn touch(cache: &BlockCache, i: u64) -> bool {
+        let mut hit = true;
+        let load = || {
+            hit = false;
+            Ok(block(100))
+        };
+        cache.get_or_load((1, i), load).unwrap();
+        hit
+    }
+
+    #[test]
+    fn blocks_read_again_outlive_blocks_read_once() {
+        // room for ten blocks, in one shard
+        let cache = BlockCache::new(1000);
+        assert!(!touch(&cache, 0));
+        assert!(!touch(&cache, 1));
+        assert!(touch(&cache, 0), "read again: spared once");
+        // a scan of blocks nothing returns to, longer than the room left
+        for i in 100..112 {
+            assert!(!touch(&cache, i));
+            assert!(cache.used() <= 1000);
+        }
+        assert!(touch(&cache, 0), "outlived the scan");
+        assert!(!touch(&cache, 1), "read once: evicted by it");
+        // spared once per read, not for ever: a lap of the cache later
+        // it is gone
+        for i in 200..230 {
+            touch(&cache, i);
+        }
+        assert!(!touch(&cache, 0));
+
+        let stats = cache.read_stats();
+        assert_eq!(stats.cache_hits, 2);
+        assert_eq!(stats.cache_misses, 2 + 12 + 1 + 30 + 1);
+        assert_eq!(stats.cache_misses - stats.cache_evictions, 10, "full");
+    }
+
+    #[test]
+    fn a_large_cache_is_sharded_and_stays_in_budget_under_threads() {
+        let capacity = 64 << 20;
+        let cache = BlockCache::new(capacity);
+        assert_eq!(cache.shards.len(), 16);
+        assert_eq!(BlockCache::new(1 << 40).shards.len(), MAX_SHARDS);
+        assert_eq!(BlockCache::new(0).shards.len(), 1);
+
+        // four times the budget, read by eight threads at once
+        let blocks = (4 * capacity / (64 << 10)) as u64;
+        std::thread::scope(|s| {
+            for t in 0..8u64 {
+                let cache = &cache;
+                s.spawn(move || {
+                    for i in 0..blocks {
+                        let key = (t % 2, (i * 7 + t) % blocks);
+                        let got = cache.get_or_load(key, || Ok(block(64 << 10))).unwrap();
+                        assert_eq!(got.len(), 64 << 10);
+                    }
+                });
+            }
+        });
+        assert!(cache.used() <= capacity);
+        let stats = cache.read_stats();
+        assert_eq!(stats.cache_hits + stats.cache_misses, 8 * blocks);
+        assert!(stats.cache_evictions > 0);
+
+        cache.forget(0);
+        cache.forget(1);
+        assert_eq!(cache.used(), 0);
+        assert!(cache.blocks.pin().is_empty());
+    }
+
+    #[test]
+    fn point_reads_count_the_blocks_they_search_in_vain() {
+        let path = tmp("probes");
+        build(&path);
+        let t = Table::open(&path, 1).unwrap();
+        let cache = BlockCache::new(1 << 20);
+        assert!(t.get(1, &key(10), &cache).unwrap().is_some());
+        // odd keys are absent, but fall inside a block
+        assert!(t.get(1, &key(11), &cache).unwrap().is_none());
+        // no such keyspace: no block is read
+        assert!(t.get(3, &key(10), &cache).unwrap().is_none());
+        let stats = cache.read_stats();
+        assert_eq!((stats.table_probes, stats.table_probe_misses), (2, 1));
+        assert_eq!((stats.cache_hits, stats.cache_misses), (1, 1));
         std::fs::remove_file(&path).unwrap();
     }
 
