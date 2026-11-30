@@ -9,7 +9,8 @@
 //! streams, and write and read through the struct's generated faces.
 //! [`guide::operators`] lists every combinator with what it keeps and
 //! has recipes for counts, joins and top-k; [`guide::operating`] covers
-//! running a store: schema changes, memory, checkpoints, async.
+//! running a store: schema changes, memory, checkpoints, async;
+//! [`guide::search`] builds a search engine from the parts in [`search`].
 //!
 //! Bottom up:
 //!
@@ -88,6 +89,8 @@ pub mod guide {
     pub mod operators {}
     #[doc = include_str!("../docs/operating.md")]
     pub mod operating {}
+    #[doc = include_str!("../docs/search.md")]
+    pub mod search {}
 }
 
 pub mod search;

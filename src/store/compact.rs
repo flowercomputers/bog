@@ -96,12 +96,15 @@ impl Shared {
         let mut built = BuiltIndexes::default();
         for ks in ids {
             // newest first, so the first cursor holding a key wins; inputs
-            // at or below the keyspace's floor hold nothing visible for it
+            // at or below the keyspace's floor hold nothing visible for it.
+            // Only the tables that hold the keyspace: a dropped one is in
+            // none above its floor, and is no longer declared.
             let floor = floors.get(&ks).copied().unwrap_or(0);
             let mut cursors: Vec<TableCursor> = inputs
                 .iter()
                 .rev()
                 .take_while(|t| t.epoch() > floor)
+                .filter(|t| t.holds(ks))
                 .map(|t| t.cursor(ks, None))
                 .collect();
             if cursors.is_empty() {

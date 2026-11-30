@@ -1021,6 +1021,11 @@ impl Table {
         self.index.get(&ks).map_or(0, |run| run.blocks.len())
     }
 
+    /// Whether this table has a run for keyspace `ks`.
+    pub fn holds(&self, ks: u64) -> bool {
+        self.index.contains_key(&ks)
+    }
+
     pub fn keyspaces(&self) -> impl Iterator<Item = u64> + '_ {
         self.index.keys().copied()
     }

@@ -2,7 +2,7 @@
 //! completion, retraction correctness, recovery, a tokenizer as a type,
 //! and block-max top-k against brute force.
 
-use bog::schema::{Codec, Declare, Id, MapView, Schema, SearchView, Table, Tokenizer, intern};
+use bog::schema::{Change, Codec, Declare, Id, MapView, Schema, SearchView, Table, Tokenizer};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Codec)]
 struct Album {
@@ -205,32 +205,28 @@ fn tokenizer_is_a_type() {
     });
 }
 
+/// Doc numbers never leave the index, so its changes are subscribed
+/// to through a view over its `(term, document)` rows.
 #[test]
-fn search_postings_are_subscribable() {
+fn search_rows_are_subscribable() {
     let db = Catalog::memory().build().unwrap();
     let ids = seed(&db);
-    let sub = db.read(|r| r.search.subscribe());
+    let sub = db.read(|r| r.term_docs.subscribe());
     db.write(|tx| tx.albums.upsert(ids[3], album("Giant Steps", "Coltrane")))
         .unwrap();
     let c = sub.recv().unwrap();
-    // the document was re-indexed at a new length: kept terms leave at
-    // the old length and arrive at the new, netting to nothing
-    let mut net: std::collections::BTreeMap<u64, i64> = Default::default();
-    for (t, _, d) in &c.changes {
-        *net.entry(*t).or_insert(0) += d;
-    }
-    let retracted: Vec<u64> = net
-        .iter()
-        .filter(|(_, d)| **d < 0)
-        .map(|(t, _)| *t)
-        .collect();
-    let mut want: Vec<u64> = ["of", "sheets", "sound"]
-        .iter()
-        .map(|t| intern(t))
-        .collect();
-    want.sort();
-    assert_eq!(retracted, want);
-    assert!(c.changes.iter().all(|(_, doc, _)| *doc == ids[3]));
+    // the document was re-indexed: the terms it kept net to nothing,
+    // the ones it lost leave it
+    let mut changes = c.changes.clone();
+    changes.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        changes,
+        vec![
+            ("of".to_string(), Change::Replace(2, 1)),
+            ("sheets".to_string(), Change::Delete(1)),
+            ("sound".to_string(), Change::Delete(1)),
+        ]
+    );
 }
 
 /// Block-max top-k must agree with brute-force scoring exactly: same

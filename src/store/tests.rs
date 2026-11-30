@@ -319,6 +319,60 @@ fn a_keyspace_is_held_to_its_layout_and_not_its_type_names() {
 }
 
 #[test]
+fn a_derived_keyspace_rebuilt_under_another_layout_is_not_held_to_the_old_one() {
+    let dir = tmpdir("layouts-derived");
+    let before = KeyspaceId::<u8, i64>::new(5);
+    {
+        let store = StoreBuilder::new(DurabilityPolicy::RELAXED)
+            .dir(&dir)
+            .keyspace(KS)
+            .derived(before)
+            .graph(1)
+            .build()
+            .unwrap();
+        put(&store, &[(1, Some(10))]);
+        let mut tx = store.begin().unwrap();
+        let mut ks = tx.keyspace(before);
+        if let Some(r) = ks.resolve(&1, Change::Insert(4)).unwrap() {
+            ks.absorb(1, r).unwrap();
+        }
+        store.finish(tx).unwrap();
+    }
+
+    // its old rows, in the WAL still, are neither decoded nor kept
+    let after = KeyspaceId::<u8, (i64, i64)>::new(5);
+    let store = StoreBuilder::new(DurabilityPolicy::RELAXED)
+        .dir(&dir)
+        .keyspace(KS)
+        .derived(after)
+        .graph(1)
+        .build_with(|tx| {
+            let mut ks = tx.keyspace(after);
+            if let Some(r) = ks.resolve(&2, Change::Insert((7, 7))).unwrap() {
+                ks.absorb(2, r).unwrap();
+            }
+            Ok(false)
+        })
+        .unwrap();
+    let snap = store.snapshot();
+    assert_eq!(snap.get(after, &1).unwrap().map(|v| *v), None);
+    assert_eq!(snap.get(after, &2).unwrap().map(|v| *v), Some((7, 7)));
+    assert_eq!(read(&store, 1), Some(10));
+    drop(snap);
+    drop(store);
+
+    // a base keyspace is still held to its layout
+    let reshaped = StoreBuilder::new(DurabilityPolicy::RELAXED)
+        .dir(&dir)
+        .keyspace(KeyspaceId::<u8, (i64, i64)>::new(3))
+        .derived(after)
+        .graph(1)
+        .build();
+    assert!(matches!(reshaped, Err(Error::KeyspaceLayout { id: 3, .. })));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_store_from_before_layouts_is_held_to_its_type_names_then_recorded() {
     let dir = tmpdir("layouts-legacy");
     {
@@ -1820,6 +1874,37 @@ fn run_indexes_follow_runs_through_folds_checkpoints_and_compaction() {
     assert_eq!(live_rows(&plain).len(), model.len());
     drop(plain);
     fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn compaction_passes_over_a_dropped_keyspace_under_newer_tables() {
+    const OTHER: KeyspaceId<u8, i64> = KeyspaceId::new(4);
+    let dir = tmpdir("dropped-compact");
+    let build = |f: fn(StoreBuilder) -> StoreBuilder| {
+        f(StoreBuilder::new(DurabilityPolicy::RELAXED).dir(&dir)).build()
+    };
+    {
+        let store = build(|b| b.keyspace(KS).keyspace(OTHER)).unwrap();
+        let mut tx = store.begin().unwrap();
+        tx.keyspace(KS).absorb(1, Change::Insert(10)).unwrap();
+        tx.keyspace(OTHER).absorb(1, Change::Insert(20)).unwrap();
+        store.finish(tx).unwrap();
+        store.checkpoint().unwrap();
+    }
+    // KS is dropped: its rows stay in the first table, under a floor
+    let store = build(|b| b.keyspace(OTHER)).unwrap();
+    let mut tx = store.begin().unwrap();
+    tx.keyspace(OTHER).absorb(2, Change::Insert(30)).unwrap();
+    store.finish(tx).unwrap();
+    store.checkpoint().unwrap();
+    assert_eq!(store.stats().tables, 2);
+    // the merge meets the dropped keyspace in a window with a table
+    // newer than its floor, and leaves it behind
+    assert!(store.compact().unwrap());
+    assert_eq!(store.stats().tables, 1);
+    assert!(store.keyspace_totals().iter().all(|k| k.id == OTHER.raw()));
+    let other = |k: u8| store.snapshot().get(OTHER, &k).unwrap().map(|v| *v);
+    assert_eq!((other(1), other(2)), (Some(20), Some(30)));
 }
 
 #[test]

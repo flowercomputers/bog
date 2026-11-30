@@ -368,10 +368,25 @@ impl StoreBuilder {
             }
             None => Manifest::new(dp),
         };
+        // a changed graph empties every derived keyspace before anything
+        // reads it (see `reconcile_graph`), so what they were written as
+        // does not matter: their layouts are not held to, and their WAL
+        // sections are not decoded
+        let rebuilt: BTreeSet<u64> = match m.graph == Some(fp) {
+            true => BTreeSet::new(),
+            false => keyspaces
+                .iter()
+                .filter(|(_, d)| d.derived)
+                .map(|(id, _)| *id)
+                .collect(),
+        };
         for (id, decl) in &keyspaces {
             let Some((key, merge)) = m.keyspaces.get(id) else {
                 continue;
             };
+            if rebuilt.contains(id) {
+                continue;
+            }
             let recorded = (key.clone(), merge.clone());
             let registered = (decl.key, decl.merge);
             match m.layouts.get(id) {
@@ -409,7 +424,8 @@ impl StoreBuilder {
             .collect();
         sweep_orphans(&dir, &m)?;
         let tables = open_tables(&dir, &m, &keyspaces, &dropped)?;
-        let replayed = replay(&dir, &m, &keyspaces, &dropped)?;
+        let unread: BTreeSet<u64> = dropped.union(&rebuilt).copied().collect();
+        let replayed = replay(&dir, &m, &keyspaces, &unread)?;
 
         // appending after a torn tail would hide every later frame from
         // replay, so seal the segment at its last good frame instead

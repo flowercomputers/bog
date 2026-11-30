@@ -1,40 +1,52 @@
-//! [`PostingBlocks`]: the per-run block-max index on the postings
-//! keyspace.
+//! [`PostingBlocks`]: the per-run block-max index on a text index's
+//! postings keyspace.
 
-use crate::{
-    dataflow::Delta,
-    dataflow::state::Edge,
-    store::codec::{Codec, OrderedCodec},
-    store::index::RunIndex,
-};
+use crate::{dataflow::Delta, store::codec::Codec, store::index::RunIndex};
 
-use super::{Data, Posting};
+use super::{doc::Doc, text::Posting};
 
 /// Postings per block.
 const BLOCK: usize = 128;
 
-/// One block of a term's postings in one run: its document range, the
-/// largest term frequency, and the shortest document. Since BM25 grows
-/// with term frequency and shrinks with length, `(max_tf, min_dl)`
-/// bounds every score in the block under any parameters.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Block<D> {
+/// One block of a term's postings in one run: its doc range, the
+/// largest term frequency, and the shortest doc. Since BM25 grows with
+/// term frequency and shrinks with length, `(max_tf, min_dl)` bounds
+/// every score in the block under any parameters.
+pub struct Block<S> {
     pub term: u64,
-    pub first: D,
-    pub last: D,
+    pub first: Doc<S>,
+    pub last: Doc<S>,
     pub max_tf: u32,
     pub min_dl: u32,
 }
 
-/// The [`RunIndex`] every search view registers on its postings: blocks
-/// in `(term, first)` order, so a term's blocks are one contiguous slice.
-pub struct PostingBlocks<D> {
-    blocks: Vec<Block<D>>,
-    /// The block being filled, and how many postings it holds.
-    open: Option<(Block<D>, usize)>,
+impl<S> Clone for Block<S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<S> Copy for Block<S> {}
+impl<S> std::fmt::Debug for Block<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Block")
+            .field("term", &self.term)
+            .field("first", &self.first)
+            .field("last", &self.last)
+            .field("max_tf", &self.max_tf)
+            .field("min_dl", &self.min_dl)
+            .finish()
+    }
 }
 
-impl<D> Default for PostingBlocks<D> {
+/// The [`RunIndex`] every text index registers on its postings: blocks
+/// in `(term, first)` order, so a term's blocks are one contiguous slice.
+pub struct PostingBlocks<S> {
+    blocks: Vec<Block<S>>,
+    /// The block being filled, and how many postings it holds.
+    open: Option<(Block<S>, usize)>,
+}
+
+impl<S> Default for PostingBlocks<S> {
     fn default() -> Self {
         PostingBlocks {
             blocks: Vec::new(),
@@ -43,30 +55,27 @@ impl<D> Default for PostingBlocks<D> {
     }
 }
 
-impl<D: Data> PostingBlocks<D> {
-    /// The blocks of `term` in this run, in document order.
-    pub fn blocks_for(&self, term: u64) -> &[Block<D>] {
+impl<S> PostingBlocks<S> {
+    /// The blocks of `term` in this run, in doc order.
+    pub fn blocks_for(&self, term: u64) -> &[Block<S>] {
         let lo = self.blocks.partition_point(|b| b.term < term);
         let hi = lo + self.blocks[lo..].partition_point(|b| b.term == term);
         &self.blocks[lo..hi]
     }
 
-    pub fn blocks(&self) -> &[Block<D>] {
+    pub fn blocks(&self) -> &[Block<S>] {
         &self.blocks
     }
 }
 
-impl<D: Data> RunIndex<Posting<D>, Delta> for PostingBlocks<D> {
+impl<S: 'static> RunIndex<Posting<S>, Delta> for PostingBlocks<S> {
     const NAME: &'static str = "posting-blocks";
 
-    fn push(&mut self, key: &Posting<D>, value: Option<&Delta>) {
-        let (term, doc, dl) = key;
-        let Edge::Val(doc) = doc else {
-            unreachable!("postings are kept by document")
-        };
+    fn push(&mut self, key: &Posting<S>, value: Option<&Delta>) {
+        let &(term, doc, dl) = key;
         // a block closes at `BLOCK` postings or at a term change
         let fresh = match &self.open {
-            Some((b, n)) => b.term != *term || *n == BLOCK,
+            Some((b, n)) => b.term != term || *n == BLOCK,
             None => true,
         };
         if fresh {
@@ -75,9 +84,9 @@ impl<D: Data> RunIndex<Posting<D>, Delta> for PostingBlocks<D> {
             }
             self.open = Some((
                 Block {
-                    term: *term,
-                    first: doc.clone(),
-                    last: doc.clone(),
+                    term,
+                    first: doc,
+                    last: doc,
                     max_tf: 0,
                     min_dl: u32::MAX,
                 },
@@ -85,14 +94,14 @@ impl<D: Data> RunIndex<Posting<D>, Delta> for PostingBlocks<D> {
             ));
         }
         let (b, n) = self.open.as_mut().expect("opened above");
-        b.last = doc.clone();
+        b.last = doc;
         // only positive rows can raise a score; a retraction in this run
         // only lowers what an older run holds
         if let Some(&tf) = value
             && tf > 0
         {
             b.max_tf = b.max_tf.max(tf as u32);
-            b.min_dl = b.min_dl.min(*dl);
+            b.min_dl = b.min_dl.min(dl);
         }
         *n += 1;
     }
@@ -105,7 +114,7 @@ impl<D: Data> RunIndex<Posting<D>, Delta> for PostingBlocks<D> {
     }
 
     fn resident_bytes(&self) -> usize {
-        self.blocks.capacity() * size_of::<Block<D>>()
+        self.blocks.capacity() * size_of::<Block<S>>()
     }
 
     fn encode(&self, out: &mut Vec<u8>) -> bool {
@@ -127,17 +136,12 @@ impl<D: Data> RunIndex<Posting<D>, Delta> for PostingBlocks<D> {
         for _ in 0..n {
             blocks.push(Block {
                 term: u64::decode(&mut p).ok()?,
-                first: D::decode(&mut p).ok()?,
-                last: D::decode(&mut p).ok()?,
+                first: Doc::decode(&mut p).ok()?,
+                last: Doc::decode(&mut p).ok()?,
                 max_tf: u32::decode(&mut p).ok()?,
                 min_dl: u32::decode(&mut p).ok()?,
             });
         }
         p.is_empty().then_some(PostingBlocks { blocks, open: None })
     }
-}
-
-#[allow(dead_code)]
-fn _ordered<D: OrderedCodec>(d: &D) -> &D {
-    d
 }
