@@ -6,6 +6,18 @@ use super::*;
 /// out.
 pub(super) const WAL_BUFFER_RETAIN: usize = 1 << 20;
 
+/// Opens a segment: a name and the [format](FORMAT) version.
+pub(super) const WAL_MAGIC: [u8; 8] = [
+    b'b',
+    b'o',
+    b'g',
+    b'w',
+    b'a',
+    b'l',
+    FORMAT as u8,
+    (FORMAT >> 8) as u8,
+];
+
 pub(super) struct Wal {
     pub(super) path: PathBuf,
     pub(super) file: File,
@@ -101,8 +113,10 @@ pub(super) fn new_segment(dir: &Path, m: &mut Manifest) -> Result<Wal> {
         file,
         #[cfg(test)]
         fail_next_write: false,
-        buffer: Vec::new(),
-        size: 0,
+        // written with the first frame; a segment that never gets one
+        // is empty, and replays as nothing
+        buffer: WAL_MAGIC.to_vec(),
+        size: WAL_MAGIC.len(),
     })
 }
 

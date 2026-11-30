@@ -11,7 +11,8 @@
 //! contain spaces but never tabs).
 //!
 //! ```text
-//! bog manifest v1
+//! bog manifest
+//! format	2
 //! policy	write=always	fsync=every:1000000000ns
 //! next-file	3
 //! option	wal-limit	67108864
@@ -36,9 +37,16 @@ use std::{
 
 use crate::store::{DurabilityPolicy, DurabilityPolicyCadence};
 
+/// The version of everything the store writes: the manifest, WAL
+/// segments, tables, and the encodings of keys and values inside them.
+/// Each file records it, and a store written under another version is
+/// refused at open with [`Error::Format`](crate::error::Error::Format).
+/// Raise it with any change to what is on disk.
+pub(crate) const FORMAT: u32 = 2;
+
 pub(crate) const MANIFEST: &str = "MANIFEST";
 pub(crate) const MANIFEST_TMP: &str = "MANIFEST.tmp";
-const HEADER: &str = "bog manifest v1";
+const HEADER: &str = "bog manifest";
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Manifest {
@@ -154,7 +162,7 @@ impl Manifest {
     pub fn encode(&self) -> String {
         let mut s = String::new();
         s.push_str(HEADER);
-        s.push('\n');
+        s.push_str(&format!("\nformat\t{FORMAT}\n"));
         s.push_str(&format!(
             "policy\twrite={}\tfsync={}\n",
             encode_cadence(&self.policy.write),
@@ -193,13 +201,35 @@ impl Manifest {
         s
     }
 
-    pub fn parse(text: &str) -> Result<Self, String> {
-        let mut lines = text.lines().enumerate().filter(|(_, l)| !l.is_empty());
+    /// The format version `text` was written under: the first thing
+    /// checked at open, since nothing else can be trusted to parse under
+    /// another. Manifests from before the version was recorded are 1.
+    pub fn format_of(text: &str) -> Result<u32, String> {
+        let mut lines = text.lines().filter(|l| !l.is_empty());
         match lines.next() {
-            Some((_, HEADER)) => {}
-            Some((_, other)) => return Err(format!("unknown manifest header {other:?}")),
+            Some("bog manifest v1") => return Ok(1),
+            Some(HEADER) => {}
+            Some(other) => return Err(format!("unknown manifest header {other:?}")),
             None => return Err("empty manifest".into()),
         }
+        lines
+            .next()
+            .and_then(|l| l.strip_prefix("format\t"))
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(|| "manifest does not say its format".into())
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match Self::format_of(text)? {
+            FORMAT => {}
+            other => return Err(format!("format {other}, where this build reads {FORMAT}")),
+        }
+        // past the header and the format line
+        let lines = text
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| !l.is_empty())
+            .skip(2);
 
         let mut policy = None;
         let mut next_file = None;
@@ -441,9 +471,15 @@ mod tests {
 
     #[test]
     fn rejects_bad_manifests() {
-        let ok = "bog manifest v1\npolicy\twrite=always\tfsync=never\nnext-file\t3\n";
+        let ok = "bog manifest\nformat\t2\npolicy\twrite=always\tfsync=never\nnext-file\t3\n";
         assert!(Manifest::parse(ok).is_ok());
         assert!(Manifest::parse("bog manifest v2\n").is_err());
+        assert_eq!(
+            Manifest::format_of("bog manifest v1\nnext-file\t3\n"),
+            Ok(1)
+        );
+        assert_eq!(Manifest::format_of("bog manifest\nformat\t9\n"), Ok(9));
+        assert!(Manifest::parse("bog manifest\nformat\t9\n").is_err());
         assert!(Manifest::parse(&format!("{ok}wal\t1\tactive\nwal\t2\tactive\n")).is_err());
         assert!(Manifest::parse(&format!("{ok}wal\t2\tsealed\t0\nwal\t1\tactive\n")).is_err());
         assert!(Manifest::parse(&format!("{ok}wal\t3\tactive\n")).is_err());

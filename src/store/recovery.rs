@@ -109,7 +109,24 @@ pub(super) fn replay(
             None => bytes.len(),
         };
 
-        let mut at = 0;
+        // a segment opens with its magic; one cut short of it holds
+        // nothing, as a segment created and never written does
+        let mut at = WAL_MAGIC.len();
+        if limit < at {
+            if seg.sealed.is_none() {
+                out.torn_active = Some(0);
+            }
+            continue;
+        }
+        if bytes[..at] != WAL_MAGIC {
+            if bytes[..6] == WAL_MAGIC[..6] {
+                return Err(Error::Format {
+                    found: u16::from_le_bytes([bytes[6], bytes[7]]) as u32,
+                    supported: FORMAT,
+                });
+            }
+            return Err(corrupt(&path, 0, "not a WAL segment"));
+        }
         while at < limit {
             let (epoch, payload, used) = match parse_frame(&bytes[at..limit]) {
                 Ok(frame) => frame,

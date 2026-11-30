@@ -63,7 +63,7 @@ use crate::{
     store::index::{
         Aux, EncodedBuilder, IndexKind, IndexedRun, LayerIndexes, Run, RunIndex, table_index,
     },
-    store::manifest::{Checkpoint, InstallError, MANIFEST_TMP, Manifest, Segment},
+    store::manifest::{Checkpoint, FORMAT, InstallError, MANIFEST_TMP, Manifest, Segment},
     store::merge::Merge,
     store::subscribe::{Publish, Senders, Subscription},
     store::table::{BlockCache, DEFAULT_BLOCK_SIZE, Table, TableBuilder, TableCursor},

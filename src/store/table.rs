@@ -6,7 +6,7 @@
 //! never needs to know key or value types.
 //!
 //! ```text
-//! magic "bogsst\0\0"
+//! magic "bogsst", format version u16
 //! data block*      entries, restart offsets, then crc32 of both
 //! index frame*     a run index's encoding, then crc32 of it
 //! index            per keyspace: the offset, length and first key of each
@@ -51,10 +51,20 @@ use smallvec::SmallVec;
 use crate::hash::{Fixed, Map};
 use crate::{
     error::{Error, IoContext, Result},
-    store::{index::TableIndexes, options::ReadStats},
+    store::{index::TableIndexes, manifest::FORMAT, options::ReadStats},
 };
 
-const MAGIC: &[u8; 8] = b"bogsst\0\0";
+/// Opens and closes a table: a name and the [format](FORMAT) version.
+const MAGIC: &[u8; 8] = &[
+    b'b',
+    b'o',
+    b'g',
+    b's',
+    b's',
+    b't',
+    FORMAT as u8,
+    (FORMAT >> 8) as u8,
+];
 const FOOTER: usize = 8 + 8 + 8 + 4 + 8;
 /// The default block size: a block is cut once its entries reach this.
 pub(crate) const DEFAULT_BLOCK_SIZE: usize = 4096;
@@ -404,8 +414,14 @@ impl Table {
         let mut head = [0u8; 8];
         file.read_exact_at(&mut head, 0)
             .ctx("reading table", path)?;
-        if &head != MAGIC {
+        if head[..6] != MAGIC[..6] {
             return Err(corrupt(0, "not a table"));
+        }
+        if &head != MAGIC {
+            return Err(Error::Format {
+                found: u16::from_le_bytes([head[6], head[7]]) as u32,
+                supported: FORMAT,
+            });
         }
 
         let footer_at = size - FOOTER as u64;

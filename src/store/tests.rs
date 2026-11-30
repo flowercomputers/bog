@@ -2025,3 +2025,77 @@ fn stats_count_the_open_tx_pinned_layers_and_unread_subscriptions() {
     drop((one, two));
     assert_eq!(store.stats().subscription_bytes, 0);
 }
+
+#[test]
+fn a_store_in_another_format_is_refused_whichever_file_says_so() {
+    use crate::store::manifest::FORMAT;
+    let dir = tmpdir("format");
+    {
+        // one row in a table, one in the WAL
+        let store = open(&dir, DurabilityPolicy::RELAXED).unwrap();
+        put(&store, &[(1, Some(10))]);
+        store.checkpoint().unwrap();
+        put(&store, &[(2, Some(20))]);
+    }
+    let other = Error::Format {
+        found: FORMAT + 1,
+        supported: FORMAT,
+    };
+    let refused = |why: &str| match open(&dir, DurabilityPolicy::RELAXED) {
+        Err(e) => assert_eq!(e.to_string(), other.to_string(), "{why}"),
+        Ok(_) => panic!("{why}: opened"),
+    };
+    let files = |ext: &str| -> Vec<PathBuf> {
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == ext))
+            .collect()
+    };
+    // the version sits after the six-byte name in tables and segments
+    let bump = |path: &Path, by: u8| {
+        let mut bytes = std::fs::read(path).unwrap();
+        bytes[6] = bytes[6].wrapping_add(by);
+        std::fs::write(path, bytes).unwrap();
+    };
+
+    let manifest = dir.join("MANIFEST");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    assert!(text.starts_with(&format!("bog manifest\nformat\t{FORMAT}\n")));
+    std::fs::write(
+        &manifest,
+        text.replace(
+            &format!("format\t{FORMAT}"),
+            &format!("format\t{}", FORMAT + 1),
+        ),
+    )
+    .unwrap();
+    refused("manifest");
+    std::fs::write(&manifest, &text).unwrap();
+
+    let mut checked = 0;
+    for ext in ["ckpt", "wal"] {
+        for path in files(ext) {
+            if std::fs::metadata(&path).unwrap().len() < 8 {
+                continue;
+            }
+            bump(&path, 1);
+            refused(ext);
+            bump(&path, 255);
+            checked += 1;
+        }
+    }
+    assert!(checked >= 2, "a table and a segment were checked");
+
+    // a manifest from before the format was recorded
+    std::fs::write(&manifest, "bog manifest v1\nnext-file\t3\n").unwrap();
+    match open(&dir, DurabilityPolicy::RELAXED) {
+        Err(Error::Format { found: 1, .. }) => {}
+        other => panic!("expected a format error, got {:?}", other.err()),
+    }
+    std::fs::write(&manifest, &text).unwrap();
+
+    // and put back as it was, it opens with everything in it
+    let store = open(&dir, DurabilityPolicy::RELAXED).unwrap();
+    assert_eq!((read(&store, 1), read(&store, 2)), (Some(10), Some(20)));
+}

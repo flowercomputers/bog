@@ -318,7 +318,18 @@ impl StoreBuilder {
         // replay whatever is on disk even if this run will not write: the
         // previous run's settings may have differed from these
         let mut m = match manifest::read(&dir).ctx("reading manifest in", &dir)? {
-            Some(text) => Manifest::parse(&text).map_err(Error::Manifest)?,
+            Some(text) => {
+                match Manifest::format_of(&text).map_err(Error::Manifest)? {
+                    FORMAT => {}
+                    found => {
+                        return Err(Error::Format {
+                            found,
+                            supported: FORMAT,
+                        });
+                    }
+                }
+                Manifest::parse(&text).map_err(Error::Manifest)?
+            }
             None => Manifest::new(dp),
         };
         for (id, decl) in &keyspaces {

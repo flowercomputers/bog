@@ -34,6 +34,10 @@ pub enum Error {
     InvalidOption(&'static str),
     /// The manifest could not be parsed.
     Manifest(String),
+    /// The store was written in another version of the on-disk format
+    /// than this build reads. There is no conversion: rebuild the store
+    /// from its source, or open it with the build that wrote it.
+    Format { found: u32, supported: u32 },
     /// A keyspace is registered with different types than it was written with.
     KeyspaceType {
         id: u64,
@@ -119,6 +123,10 @@ impl fmt::Display for Error {
             Self::Policy(why) => write!(f, "durability policy: {why}"),
             Self::InvalidOption(why) => write!(f, "invalid option: {why}"),
             Self::Manifest(why) => write!(f, "bad manifest: {why}"),
+            Self::Format { found, supported } => write!(
+                f,
+                "the store is in format {found}, and this build reads format {supported}"
+            ),
             Self::KeyspaceType {
                 id,
                 recorded,
