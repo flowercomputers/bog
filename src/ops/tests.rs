@@ -438,6 +438,8 @@ struct Sinks {
     max_key: Sink<(u8, u8)>,
     top: Sink<(u8, u8)>,
     by_value_join: Sink<(u8, u8, u8)>,
+    lookup: Sink<(u8, Looked1)>,
+    chained: Sink<(u8, Looked2)>,
 }
 
 impl Sinks {
@@ -449,6 +451,8 @@ impl Sinks {
             max_key: Sink::new(),
             top: Sink::new(),
             by_value_join: Sink::new(),
+            lookup: Sink::new(),
+            chained: Sink::new(),
         }
     }
     fn commit(&self) {
@@ -458,6 +462,8 @@ impl Sinks {
         self.max_key.commit();
         self.top.commit();
         self.by_value_join.commit();
+        self.lookup.commit();
+        self.chained.commit();
     }
     fn abort(&self) {
         self.join.abort();
@@ -466,6 +472,8 @@ impl Sinks {
         self.max_key.abort();
         self.top.abort();
         self.by_value_join.abort();
+        self.lookup.abort();
+        self.chained.abort();
     }
     fn reset(&self) {
         self.join.reset();
@@ -474,6 +482,8 @@ impl Sinks {
         self.max_key.reset();
         self.top.reset();
         self.by_value_join.reset();
+        self.lookup.reset();
+        self.chained.reset();
     }
     fn check(&self, l: &Table, r: &Table, at: &str) {
         let join = ones(
@@ -519,6 +529,22 @@ impl Sinks {
                 .collect(),
         );
         assert_eq!(self.by_value_join.rows(), bvj, "by-value join {at}");
+        let lookup = ones(
+            l.iter()
+                .map(|(k, a)| (*k, (*a, r.get(a).copied())))
+                .collect(),
+        );
+        assert_eq!(self.lookup.rows(), lookup, "lookup {at}");
+        let chained = ones(
+            l.iter()
+                .filter(|(_, a)| **a != 0)
+                .map(|(k, a)| {
+                    let b = r.get(a).copied();
+                    (*k, (*a, b, b.and_then(|b| r.get(&b).copied())))
+                })
+                .collect(),
+        );
+        assert_eq!(self.chained.rows(), chained, "chained lookup {at}");
     }
 }
 
@@ -559,7 +585,155 @@ fn table_graph(version: u64, sinks: &Sinks) -> OpDag {
         Join::new(a, r, |v: &u8, k: &u8, b: &u8| (*v, *k, *b))
     });
     g.nary(&[bvj], sinks.by_value_join.clone());
+    // l's value is a foreign key into r; the output is read from both
+    let looked = Looked::new(
+        g.state(l),
+        g.state(r),
+        Arc::new(|_: &u8, a: &u8| Some(*a)),
+        Arc::new(|_: &u8, a: &u8, b: Option<&u8>| Some((*a, b.copied()))),
+    );
+    let lookup = g.binary(l, r, Lookup::new(looked.clone(), LOOKUP_INDEX));
+    let rows = g.unary(lookup, Flatten::default());
+    g.nary(&[rows], sinks.lookup.clone());
+    // and again from that output, which it reads through
+    let chained = Looked::new(
+        looked,
+        g.state(r),
+        Arc::new(|_: &u8, o: &Looked1| o.1),
+        Arc::new(|_: &u8, &(a, b): &Looked1, c: Option<&u8>| (a != 0).then(|| (a, b, c.copied()))),
+    );
+    let chained = g.binary(lookup, r, Lookup::new(chained, CHAINED_INDEX));
+    let rows = g.unary(chained, Flatten::default());
+    g.nary(&[rows], sinks.chained.clone());
     g
+}
+
+type Looked1 = (u8, Option<u8>);
+type Looked2 = (u8, Option<u8>, Option<u8>);
+const LOOKUP_INDEX: lookup::ForeignKeyIndex<u8, u8> = KeyspaceId::new(40);
+const CHAINED_INDEX: lookup::ForeignKeyIndex<u8, u8> = KeyspaceId::new(41);
+
+/// Records a register's changes, as `(key, old, new)`.
+struct Changes<O>(Arc<Mutex<Vec<(u8, Option<O>, Option<O>)>>>);
+
+impl<O: Clone + Send + 'static> Nary for Changes<O> {
+    type Takes = Register<u8, Mergeless<O>>;
+    type Gives = Bag<()>;
+    type State = ();
+    fn state(&self) {}
+    fn eval(&mut self, _: &mut WriteTx, batches: &[&Self::Takes], _: &mut Bag<()>) {
+        let mut seen = self.0.lock().unwrap();
+        for b in batches {
+            for (k, c) in b.iter() {
+                seen.push((*k, c.old_value().cloned(), c.new_value().cloned()));
+            }
+        }
+    }
+}
+
+#[test]
+fn lookup_changes_each_affected_key_once() {
+    let dir = tmpdir("lookup-deltas");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut g = OpDag::new();
+    let (l, r) = (g.table(L), g.table(R));
+    let looked = Looked::new(
+        g.state(l),
+        g.state(r),
+        Arc::new(|_: &u8, a: &u8| Some(*a)),
+        Arc::new(|_: &u8, a: &u8, b: Option<&u8>| Some((*a, b.copied()))),
+    );
+    let lookup = g.binary(l, r, Lookup::new(looked, LOOKUP_INDEX));
+    g.nary(&[lookup], Changes(seen.clone()));
+    let db = Db::open(builder(&dir), g).unwrap();
+    // one transaction of writes `(table, key, value)`, and its changes
+    let step = |writes: &[(KeyspaceId<u8, Mergeless<u8>>, u8, Option<u8>)]| {
+        seen.lock().unwrap().clear();
+        db.write(|tx| {
+            for &(t, k, v) in writes {
+                tx.table(t).set(k, v)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        std::mem::take(&mut *seen.lock().unwrap())
+    };
+    const A: u8 = 1;
+    const B: u8 = 2;
+    const C: u8 = 3;
+
+    // many left rows share one foreign key; C's is missing
+    assert_eq!(
+        step(&[
+            (R, 1, Some(10)),
+            (L, A, Some(1)),
+            (L, B, Some(1)),
+            (L, C, Some(2))
+        ]),
+        [
+            (A, None, Some((1, Some(10)))),
+            (B, None, Some((1, Some(10)))),
+            (C, None, Some((2, None))),
+        ]
+    );
+    // a right update re-emits every row naming it, and no other
+    assert_eq!(
+        step(&[(R, 1, Some(11))]),
+        [
+            (A, Some((1, Some(10))), Some((1, Some(11)))),
+            (B, Some((1, Some(10))), Some((1, Some(11)))),
+        ]
+    );
+    // A moves to key 2 as key 2 arrives: A once, old pairing retracted
+    assert_eq!(
+        step(&[(L, A, Some(2)), (R, 2, Some(20))]),
+        [
+            (A, Some((1, Some(11))), Some((2, Some(20)))),
+            (C, Some((2, None)), Some((2, Some(20)))),
+        ]
+    );
+    // a right delete turns Some into None
+    assert_eq!(
+        step(&[(R, 1, None)]),
+        [(B, Some((1, Some(11))), Some((1, None)))]
+    );
+    // a left update and a right delete together: each key once
+    assert_eq!(
+        step(&[(L, B, Some(2)), (R, 2, None)]),
+        [
+            (A, Some((2, Some(20))), Some((2, None))),
+            (B, Some((1, None)), Some((2, None))),
+            (C, Some((2, Some(20))), Some((2, None))),
+        ]
+    );
+    // a left delete, and a right insert in the same tx that it named
+    assert_eq!(
+        step(&[(L, A, None), (R, 2, Some(21))]),
+        [
+            (A, Some((2, None)), None),
+            (B, Some((2, None)), Some((2, Some(21)))),
+            (C, Some((2, None)), Some((2, Some(21)))),
+        ]
+    );
+    // a write that changes nothing the lookup shows emits nothing
+    assert_eq!(step(&[(R, 5, Some(50)), (L, B, Some(2))]), []);
+
+    // the index holds just (fk, pk), one per left row
+    let index: Vec<_> = db
+        .store()
+        .snapshot()
+        .range(LOOKUP_INDEX, ..)
+        .map(|r| r.unwrap().0.into_owned())
+        .collect();
+    assert_eq!(
+        index,
+        [
+            (2, crate::dataflow::state::Edge::Val(B)),
+            (2, crate::dataflow::state::Edge::Val(C))
+        ]
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -8,6 +8,8 @@
 //!   [`CountRows`]: just which rows are present.
 //! - [`join`]: the inner join, reactive on both sides.
 //! - [`semijoin`]: rows whose key the other side does (or does not) have.
+//! - [`lookup`]: a foreign-key join that keeps the left key, storing only
+//!   an index of the references.
 //! - [`aggregate`]: per-key reductions in data position (min, max, top-k,
 //!   aggregate, and any other). Totals and counts are [`Sum`].
 //! - [`foreign_key`]: references to keys the other side lacks, and
@@ -32,6 +34,7 @@ pub mod foreign_key;
 mod index_by;
 pub mod join;
 pub mod linear;
+pub mod lookup;
 pub mod materialize;
 pub mod semijoin;
 mod sum;
@@ -46,6 +49,7 @@ pub use foreign_key::ForeignKey;
 pub use index_by::IndexBy;
 pub use join::Join;
 pub use linear::{Explode, Filter, FilterMap, FlatMap, Flatten, Map, Negate};
+pub use lookup::{Looked, Lookup};
 pub use materialize::Materialize;
 pub use semijoin::Semijoin;
 pub use sum::Sum;

@@ -192,7 +192,9 @@ fn register_for<K: Data, V: Data>(
 ) -> (Keyed<K, V>, Arc<dyn KeyedReader<K, V>>) {
     if let Some(origin) = from.origin()
         && let OriginKind::Register {
-            changes, reader, ..
+            changes,
+            reader: Some(reader),
+            ..
         } = &origin.kind
     {
         let (changes, reader) = (changes.clone(), reader.clone());

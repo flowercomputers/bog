@@ -151,7 +151,9 @@ where
     C: Chain<Out = (K, V)>,
 {
     /// Inner join against a register on the same key: each row pairs
-    /// with the key's one right value, so the kind is kept.
+    /// with the key's one right value, so the kind is kept. To follow a
+    /// foreign key from a register and keep its key, use
+    /// [`lookup`](Keyed::lookup).
     pub fn with<B: Data, O: Data, F>(&self, other: &impl KeyedFeed<K, B>, mut f: F) -> Rows<K, O, M>
     where
         F: FnMut(&K, &V, &B) -> O + Send + 'static,

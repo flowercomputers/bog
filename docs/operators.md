@@ -120,6 +120,7 @@ On a `Keyed<K, V>`, over the whole register: `count()`, `sum()`,
 | method | on | against | gives | |
 |---|---|---|---|---|
 | `with(&other, f)` | either | a `Keyed` on the same key | same kind | inner join with the key's one value |
+| `lookup(&other, fk, f)` | `Keyed` | a `Keyed` on the key `fk` gives | `Keyed<K, O>` | left or inner join along a foreign key, keeping the key |
 | `join(&other, f)` | `Grouped` | a `Grouped` on the same key | `Grouped<K, O>` | every pair under each key |
 | `matching(&other)` | either | either | same kind | rows whose key the other side has |
 | `without(&other)` | either | either | same kind | rows whose key the other side lacks |
@@ -128,7 +129,8 @@ On a `Keyed<K, V>`, over the whole register: `count()`, `sum()`,
 A join keeps nothing of its own. It reads both sides by key, so a side
 that is not already kept by key is arranged first. Joining two tables
 on their own keys therefore stores nothing. Joining on a foreign key
-arranges the side that had to be regrouped.
+arranges the side that had to be regrouped. `lookup` joins on a foreign key
+without regrouping: it keeps an index of the references, not the rows.
 
 A change on either side re-emits the rows it pairs with. A value that
 many rows join to is rewritten into all of them when it changes; see
@@ -207,110 +209,90 @@ A key with no rows has no count: `get` gives `None`, not `Some(0)`.
 
 ## Looking a row up in another table
 
-`with` is the join to a table on its key. To follow a foreign key,
-regroup by it first.
-
-```rust
-use bog::schema::{Declare, GroupView, Schema, Table};
-
-#[derive(Schema)]
-struct Shop {
-    albums: Table<u32, String>,
-    /// order -> (album, quantity)
-    orders: Table<u32, (u32, i64)>,
-    /// album title -> (order, quantity)
-    #[view]
-    sold: GroupView<String, (u32, i64)>,
-}
-
-impl Declare for Shop {
-    fn declare(b: &mut ShopBuilder) {
-        let sold = b
-            .orders
-            .entries()
-            .key_by(|(_, (album, _))| *album)
-            .with(&b.albums, |_, (order, (_, qty)), title| (title.clone(), (*order, *qty)))
-            .values()
-            .key_by(|(title, _)| title.clone())
-            .map(|(_, sale)| *sale);
-        b.sold.define(&sold);
-    }
-}
-
-let db = Shop::memory().build()?;
-db.write(|tx| {
-    tx.albums.upsert(7, "Blue".into())?;
-    tx.orders.upsert(1, (7, 2))?;
-    tx.orders.upsert(2, (9, 1)) // no such album
-})?;
-db.read(|r| -> bog::Result<()> {
-    assert_eq!(r.sold.get(&"Blue".to_string())?, [((1, 2), 1)]);
-    Ok(())
-})?;
-# Ok::<(), bog::Error>(())
-```
-
-It is an inner join: order 2 names no album, so it is in no row. To
-refuse such an order instead, declare
-`b.orders.foreign_key(&b.albums, |(album, _)| *album)`.
-
-## Left join
-
-Keep the rows with no match, with `None` for the missing side: the
-matches, and beside them the rows `without` a match.
+`lookup` follows a foreign key: each row, the row of the other table
+its key names, still under the row's own key. `f` sees `None` where
+there is no such row; return `Some` anyway for a left join, or give up
+with `?` for an inner one.
 
 ```rust
 use bog::schema::{Declare, MapView, Schema, Table};
 
 #[derive(Schema)]
 struct Shop {
+    customers: Table<u32, String>,
     albums: Table<u32, String>,
-    /// order -> (album, quantity)
-    orders: Table<u32, (u32, i64)>,
-    /// order -> (quantity, title if the album is known)
+    /// order -> (customer, album, quantity)
+    orders: Table<u32, (u32, u32, i64)>,
+    /// order -> (title, if the album is known, and quantity)
     #[view]
-    lines: MapView<u32, (i64, Option<String>)>,
+    lines: MapView<u32, (Option<String>, i64)>,
+    /// order -> (customer, title): only orders whose album is known
+    #[view]
+    sold: MapView<u32, (String, String)>,
 }
 
 impl Declare for Shop {
     fn declare(b: &mut ShopBuilder) {
-        let by_album = b.orders.entries().key_by(|(_, (album, _))| *album);
-        let known = by_album.with(&b.albums, |_, (order, (_, qty)), title| {
-            (*order, (*qty, Some(title.clone())))
-        });
-        let unknown = by_album
-            .without(&b.albums)
-            .map(|(order, (_, qty))| (*order, (*qty, None)));
-        let lines = known
-            .concat(&unknown)
-            .values()
-            .key_by(|(order, _)| *order)
-            .map(|(_, line)| line.clone())
-            // one line per order, by construction: say so
-            .unique();
-        b.lines.define(&lines);
+        // a left join: every order has a line
+        b.lines.define(&b.orders.lookup(
+            &b.albums,
+            |_, (_, album, _)| *album,
+            |_, (_, _, qty), title| Some((title.cloned(), *qty)),
+        ));
+        // inner joins, chained: order -> album, then -> customer
+        let titled = b.orders.lookup(
+            &b.albums,
+            |_, (_, album, _)| *album,
+            |_, (cust, ..), title| Some((*cust, title?.clone())),
+        );
+        let sold = titled.lookup(
+            &b.customers,
+            |_, (cust, _)| *cust,
+            |_, (_, title), name| Some((name?.clone(), title.clone())),
+        );
+        b.sold.define(&sold);
     }
 }
 
 let db = Shop::memory().build()?;
 db.write(|tx| {
+    tx.customers.upsert(1, "ada".into())?;
     tx.albums.upsert(7, "Blue".into())?;
-    tx.orders.upsert(1, (7, 2))?;
-    tx.orders.upsert(2, (9, 1))
+    tx.orders.upsert(1, (1, 7, 2))?;
+    tx.orders.upsert(2, (1, 9, 1)) // no such album
 })?;
 db.read(|r| -> bog::Result<()> {
-    assert_eq!(r.lines.get(&1)?, Some((2, Some("Blue".into()))));
-    assert_eq!(r.lines.get(&2)?, Some((1, None)));
+    assert_eq!(r.lines.get(&1)?, Some((Some("Blue".into()), 2)));
+    assert_eq!(r.lines.get(&2)?, Some((None, 1)));
+    assert_eq!(r.sold.get(&1)?, Some(("ada".into(), "Blue".into())));
+    assert_eq!(r.sold.get(&2)?, None);
     Ok(())
 })?;
-// the album arrives later, and the line follows
+// the album arrives later, and both views follow
 db.write(|tx| tx.albums.upsert(9, "Green".into()))?;
-assert_eq!(db.read(|r| r.lines.get(&2))?, Some((1, Some("Green".into()))));
+db.read(|r| -> bog::Result<()> {
+    assert_eq!(r.lines.get(&2)?, Some((Some("Green".into()), 1)));
+    assert_eq!(r.sold.get(&2)?, Some(("ada".into(), "Green".into())));
+    Ok(())
+})?;
 # Ok::<(), bog::Error>(())
 ```
 
-Several optional sides are the same again: one `with` and one
-`without` for each, over the result of the last.
+`fk` may return an `Option` of the key, for a reference that may be
+empty; `f` then sees `None` too. To refuse an order naming a missing
+album instead, declare `b.orders.foreign_key(&b.albums, ..)`.
+
+A lookup stores one small index entry per row, `(foreign key, key)`,
+to find the rows a change on the other side touches, and nothing else:
+the joined row is read from both sides when it is needed. A lookup of
+a lookup, or a `sum` or `count` over one, stores no joined rows; only
+a view defined from one keeps them, since a view is read and
+subscribed to on its own. When the looked-up row changes, every row
+naming it changes downstream, one change each.
+
+Rows that point the other way, many per key of the other side, are a
+`with` after regrouping: `b.orders.key_by(..).with(&b.albums, ..)`
+gives a `Grouped` by album.
 
 ## Top k
 

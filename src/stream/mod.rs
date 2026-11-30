@@ -333,8 +333,12 @@ pub(crate) enum OriginKind<K: Data, V: Data> {
         keyed: DynKeyed<K, V>,
         /// Its changes, as a register.
         changes: Changes<K, V>,
-        /// Reads it from a snapshot or a transaction.
-        reader: Arc<dyn KeyedReader<K, V>>,
+        /// Reads it from a snapshot or a transaction. `None` for a
+        /// register computed from several others (a
+        /// [`lookup`](Keyed::lookup)), which the graph reads but a view
+        /// cannot adopt: a view's subscriptions need a keyspace of its
+        /// own, so it materializes one.
+        reader: Option<Arc<dyn KeyedReader<K, V>>>,
     },
     /// An arrangement an operator keeps.
     Arranged {
@@ -416,6 +420,20 @@ impl<K: Data, V: Data> KeyedOrigin<K, V> {
         changes: Changes<K, V>,
         reader: Arc<dyn KeyedReader<K, V>>,
     ) -> Self {
+        Self::register_with(keyed, changes, Some(reader))
+    }
+
+    /// A register computed on demand from other states, with no reader
+    /// of its own: see [`OriginKind::Register`].
+    pub(crate) fn computed(keyed: DynKeyed<K, V>, changes: Changes<K, V>) -> Self {
+        Self::register_with(keyed, changes, None)
+    }
+
+    fn register_with(
+        keyed: DynKeyed<K, V>,
+        changes: Changes<K, V>,
+        reader: Option<Arc<dyn KeyedReader<K, V>>>,
+    ) -> Self {
         KeyedOrigin {
             state: DynState::new(keyed.clone()),
             kind: OriginKind::Register {
@@ -458,8 +476,10 @@ impl<K: Data, V: Data> KeyedOrigin<K, V> {
             let input = parent.get(g);
             g.unary(input, FilterMapValues { f: f2.clone() })
         });
-        let reader = Arc::new(FilterMappedReader::new(reader.clone(), f));
-        Some(KeyedOrigin::register(mapped, changes, reader))
+        let reader = reader.clone().map(|reader| {
+            Arc::new(FilterMappedReader::new(reader, f)) as Arc<dyn KeyedReader<K, W>>
+        });
+        Some(KeyedOrigin::register_with(mapped, changes, reader))
     }
 
     pub(crate) fn arranged(id: Arrangement<K, V>, totals: Option<KeyspaceId<K, Tally>>) -> Self {

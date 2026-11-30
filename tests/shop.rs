@@ -65,18 +65,24 @@ impl Declare for Shop {
         b.orders.reject(|o| o.qty <= 0);
         b.orders.foreign_key(&b.albums, |o| o.album);
 
-        // orders ⋈ albums: one line per order
-        let lines = b.orders.key_by(|o| o.album).with(&b.albums, |_, o, a| {
-            (o.customer, o.qty * a.price_cents, a.title.clone(), o.qty)
-        });
+        // orders ⋈ albums: one line per order, still keyed by order
+        let lines = b.orders.lookup(
+            &b.albums,
+            |_, o| o.album,
+            |_, o, a| {
+                let a = a?;
+                Some((o.customer, o.qty * a.price_cents, a.title.clone(), o.qty))
+            },
+        );
 
         // ⋈ customers, then sum per region
         b.revenue.define(
             &lines
-                .key_by(|(cust, ..)| *cust)
-                .with(&b.customers, |_, (_, cents, ..), c| {
-                    (c.region.clone(), *cents)
-                })
+                .lookup(
+                    &b.customers,
+                    |_, (cust, ..)| *cust,
+                    |_, (_, cents, ..), c| Some((c?.region.clone(), *cents)),
+                )
                 .key_by(|(region, _)| region.clone())
                 .map(|(_, cents)| *cents)
                 .sum(),
