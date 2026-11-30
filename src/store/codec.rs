@@ -2,8 +2,6 @@ use std::array;
 use std::borrow::Cow;
 use std::fmt;
 
-pub use bytes::BufMut;
-
 use crate::dataflow::Fingerprint;
 
 /// Why a byte slice could not be decoded.
@@ -290,14 +288,52 @@ impl<T: Layout> Layout for std::cmp::Reverse<T> {
 }
 
 pub trait Codec: Sized + ResidentSize + Layout {
-    fn encode(&self, out: &mut impl BufMut);
+    fn encode(&self, out: &mut Vec<u8>);
     fn decode(b: &mut &[u8]) -> Result<Self>;
     fn encode_size(&self) -> usize;
 }
 pub trait OrderedCodec: Ord + Sized + ResidentSize + Layout {
-    fn encode_ordered(&self, out: &mut impl BufMut);
+    fn encode_ordered(&self, out: &mut Vec<u8>);
     fn decode_ordered(b: &mut &[u8]) -> Result<Self>;
     fn encode_ordered_size(&self) -> usize;
+
+    /// A `Vec<Self>` as a key. A length prefix would sort `[5]` before
+    /// `[1, 2]`, so each element is preceded by 0x01 and the list ends
+    /// with 0x00: where a shorter list has its terminator, a longer one
+    /// with the same prefix has 0x01, so the shorter sorts first, which
+    /// is `Vec`'s lexicographic `Ord`. A type whose sequences have a
+    /// tighter encoding in the same order overrides all three; `u8` does.
+    #[doc(hidden)]
+    fn encode_ordered_seq(seq: &[Self], out: &mut Vec<u8>) {
+        for x in seq {
+            out.push(1);
+            x.encode_ordered(out);
+        }
+        out.push(0);
+    }
+    #[doc(hidden)]
+    fn decode_ordered_seq(b: &mut &[u8]) -> Result<Vec<Self>> {
+        let mut v = Vec::new();
+        loop {
+            match take_u8(b)? {
+                0 => return Ok(v),
+                1 => v.push(Self::decode_ordered(b)?),
+                tag => {
+                    return Err(DecodeError::InvalidTag {
+                        what: "vec marker",
+                        tag,
+                    });
+                }
+            }
+        }
+    }
+    #[doc(hidden)]
+    fn encode_ordered_seq_size(seq: &[Self]) -> usize {
+        1 + seq
+            .iter()
+            .map(|x| 1 + x.encode_ordered_size())
+            .sum::<usize>()
+    }
 }
 
 /// Decode a value that must occupy the whole slice.
@@ -346,7 +382,7 @@ fn take_bytes<'a>(b: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
 }
 
 impl Codec for () {
-    fn encode(&self, _: &mut impl BufMut) {}
+    fn encode(&self, _: &mut Vec<u8>) {}
     fn decode(_: &mut &[u8]) -> Result<Self> {
         Ok(())
     }
@@ -355,7 +391,7 @@ impl Codec for () {
     }
 }
 impl OrderedCodec for () {
-    fn encode_ordered(&self, _: &mut impl BufMut) {}
+    fn encode_ordered(&self, _: &mut Vec<u8>) {}
     fn decode_ordered(_: &mut &[u8]) -> Result<Self> {
         Ok(())
     }
@@ -366,11 +402,11 @@ impl OrderedCodec for () {
 
 // Option: 0x00 for None, 0x01 + payload for Some. None < Some matches Option's Ord.
 impl<T: Codec> Codec for Option<T> {
-    fn encode(&self, out: &mut impl BufMut) {
+    fn encode(&self, out: &mut Vec<u8>) {
         match self {
-            None => out.put_u8(0),
+            None => out.push(0),
             Some(inner) => {
-                out.put_u8(1);
+                out.push(1);
                 inner.encode(out);
             }
         }
@@ -393,11 +429,11 @@ impl<T: Codec> Codec for Option<T> {
     }
 }
 impl<T: OrderedCodec> OrderedCodec for Option<T> {
-    fn encode_ordered(&self, out: &mut impl BufMut) {
+    fn encode_ordered(&self, out: &mut Vec<u8>) {
         match self {
-            None => out.put_u8(0),
+            None => out.push(0),
             Some(inner) => {
-                out.put_u8(1);
+                out.push(1);
                 inner.encode_ordered(out);
             }
         }
@@ -432,15 +468,15 @@ impl<T: ResidentSize> ResidentSize for crate::dataflow::state::Edge<T> {
 
 // Edge: Lo < Val(_) < Hi, matching tags 0 < 1 < 2.
 impl<T: OrderedCodec> OrderedCodec for crate::dataflow::state::Edge<T> {
-    fn encode_ordered(&self, out: &mut impl BufMut) {
+    fn encode_ordered(&self, out: &mut Vec<u8>) {
         use crate::dataflow::state::Edge;
         match self {
-            Edge::Lo => out.put_u8(0),
+            Edge::Lo => out.push(0),
             Edge::Val(v) => {
-                out.put_u8(1);
+                out.push(1);
                 v.encode_ordered(out);
             }
-            Edge::Hi => out.put_u8(2),
+            Edge::Hi => out.push(2),
         }
     }
     fn decode_ordered(b: &mut &[u8]) -> Result<Self> {
@@ -462,8 +498,8 @@ impl<T: OrderedCodec> OrderedCodec for crate::dataflow::state::Edge<T> {
 
 // bool: Ord is false < true, matching 0 < 1.
 impl Codec for bool {
-    fn encode(&self, out: &mut impl BufMut) {
-        out.put_u8(*self as u8);
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.push(*self as u8);
     }
     fn decode(b: &mut &[u8]) -> Result<Self> {
         match take_u8(b)? {
@@ -477,7 +513,7 @@ impl Codec for bool {
     }
 }
 impl OrderedCodec for bool {
-    fn encode_ordered(&self, out: &mut impl BufMut) {
+    fn encode_ordered(&self, out: &mut Vec<u8>) {
         Codec::encode(self, out)
     }
     fn decode_ordered(b: &mut &[u8]) -> Result<Self> {
@@ -490,7 +526,7 @@ impl OrderedCodec for bool {
 
 // char: Ord is by code point, so the u32 big-endian encoding already sorts correctly.
 impl Codec for char {
-    fn encode(&self, out: &mut impl BufMut) {
+    fn encode(&self, out: &mut Vec<u8>) {
         u32::from(*self).encode(out);
     }
     fn decode(b: &mut &[u8]) -> Result<Self> {
@@ -501,7 +537,7 @@ impl Codec for char {
     }
 }
 impl OrderedCodec for char {
-    fn encode_ordered(&self, out: &mut impl BufMut) {
+    fn encode_ordered(&self, out: &mut Vec<u8>) {
         Codec::encode(self, out)
     }
     fn decode_ordered(b: &mut &[u8]) -> Result<Self> {
@@ -515,8 +551,8 @@ impl OrderedCodec for char {
 macro_rules! impl_int_codec {
     (@common $t:ty) => {
         impl Codec for $t {
-            fn encode(&self, out: &mut impl BufMut) {
-                out.put_slice(&self.to_be_bytes());
+            fn encode(&self, out: &mut Vec<u8>) {
+                out.extend_from_slice(&self.to_be_bytes());
             }
             fn decode(b: &mut &[u8]) -> Result<Self> {
                 Ok(<$t>::from_be_bytes(take_chunk(b)?))
@@ -529,7 +565,7 @@ macro_rules! impl_int_codec {
     (unsigned: $($t:ty),* $(,)?) => {$(
         impl_int_codec!(@common $t);
         impl OrderedCodec for $t {
-            fn encode_ordered(&self, out: &mut impl BufMut) { Codec::encode(self, out) }
+            fn encode_ordered(&self, out: &mut Vec<u8>) { Codec::encode(self, out) }
             fn decode_ordered(b: &mut &[u8]) -> Result<Self> { Codec::decode(b) }
             fn encode_ordered_size(&self) -> usize {
                 self.to_be_bytes().len()
@@ -540,7 +576,7 @@ macro_rules! impl_int_codec {
     (signed: $($t:ty),* $(,)?) => {$(
         impl_int_codec!(@common $t);
         impl OrderedCodec for $t {
-            fn encode_ordered(&self, out: &mut impl BufMut) {
+            fn encode_ordered(&self, out: &mut Vec<u8>) {
                 Codec::encode(&(self ^ <$t>::MIN), out)
             }
             fn decode_ordered(b: &mut &[u8]) -> Result<Self> {
@@ -552,7 +588,30 @@ macro_rules! impl_int_codec {
         }
     )*};
 }
-impl_int_codec!(unsigned: u8, u16, u32, u64, u128);
+impl_int_codec!(unsigned: u16, u32, u64, u128);
+impl_int_codec!(@common u8);
+// A `Vec<u8>` key is bytes, escaped as a string is: its length plus two,
+// and a byte more for each zero, where a marker a byte would double it.
+impl OrderedCodec for u8 {
+    fn encode_ordered(&self, out: &mut Vec<u8>) {
+        out.push(*self)
+    }
+    fn decode_ordered(b: &mut &[u8]) -> Result<Self> {
+        take_u8(b)
+    }
+    fn encode_ordered_size(&self) -> usize {
+        1
+    }
+    fn encode_ordered_seq(seq: &[u8], out: &mut Vec<u8>) {
+        put_escaped(seq, out)
+    }
+    fn decode_ordered_seq(b: &mut &[u8]) -> Result<Vec<u8>> {
+        Ok(take_escaped(b)?.into_owned())
+    }
+    fn encode_ordered_seq_size(seq: &[u8]) -> usize {
+        escaped_size(seq)
+    }
+}
 impl_int_codec!(signed: i8, i16, i32, i64, i128);
 
 // ---- arrays / vectors -------------------------------------------------------
@@ -578,7 +637,7 @@ fn decode_array<T, const N: usize>(mut f: impl FnMut() -> Result<T>) -> Result<[
 }
 
 impl<T: Codec, const N: usize> Codec for [T; N] {
-    fn encode(&self, out: &mut impl BufMut) {
+    fn encode(&self, out: &mut Vec<u8>) {
         for x in self {
             x.encode(out);
         }
@@ -595,7 +654,7 @@ impl<T: Codec, const N: usize> Codec for [T; N] {
     }
 }
 impl<T: OrderedCodec, const N: usize> OrderedCodec for [T; N] {
-    fn encode_ordered(&self, out: &mut impl BufMut) {
+    fn encode_ordered(&self, out: &mut Vec<u8>) {
         for x in self {
             x.encode_ordered(out);
         }
@@ -614,7 +673,7 @@ impl<T: OrderedCodec, const N: usize> OrderedCodec for [T; N] {
 
 // Vec<T>, unordered: u32 length prefix, then elements.
 impl<T: Codec> Codec for Vec<T> {
-    fn encode(&self, out: &mut impl BufMut) {
+    fn encode(&self, out: &mut Vec<u8>) {
         let len = u32::try_from(self.len()).expect("vec too long");
         len.encode(out);
         for x in self {
@@ -642,40 +701,17 @@ impl<T: Codec> Codec for Vec<T> {
     }
 }
 
-// Vec<T>, ordered: a length prefix would sort [5] before [1, 2], so instead each element
-// is preceded by 0x01 and the list ends with 0x00. Where a shorter list has its 0x00
-// terminator, a longer list with the same prefix has 0x01, so the shorter one sorts
-// first — matching Vec's lexicographic Ord.
+// Vec<T>, ordered: whatever the element type says a sequence of it is;
+// see `OrderedCodec::encode_ordered_seq`.
 impl<T: OrderedCodec> OrderedCodec for Vec<T> {
-    fn encode_ordered(&self, out: &mut impl BufMut) {
-        // TODO: This doubles the size of Vec<u8> keys... Maybe a Key(V<u8>) or Bytes(V<u8>) newtype?
-        for x in self {
-            out.put_u8(1);
-            x.encode_ordered(out);
-        }
-        out.put_u8(0);
+    fn encode_ordered(&self, out: &mut Vec<u8>) {
+        T::encode_ordered_seq(self, out)
     }
     fn decode_ordered(b: &mut &[u8]) -> Result<Self> {
-        let mut v = Vec::new();
-        loop {
-            match take_u8(b)? {
-                0 => return Ok(v),
-                1 => v.push(T::decode_ordered(b)?),
-                tag => {
-                    return Err(DecodeError::InvalidTag {
-                        what: "vec marker",
-                        tag,
-                    });
-                }
-            }
-        }
+        T::decode_ordered_seq(b)
     }
     fn encode_ordered_size(&self) -> usize {
-        let mut elsize = 0;
-        for x in self {
-            elsize += 1 + x.encode_ordered_size();
-        }
-        1 + elsize
+        T::encode_ordered_seq_size(self)
     }
 }
 
@@ -686,14 +722,14 @@ impl<T: OrderedCodec> OrderedCodec for Vec<T> {
 // "continues with anything else"), and because the terminator is two bytes it is
 // unambiguous no matter what the *next* field's first byte is. A one-byte 0x00
 // terminator with a 0x00 0xFF escape would misread "a" followed by a u8 of 255.
-fn put_escaped(s: &[u8], out: &mut impl BufMut) {
+fn put_escaped(s: &[u8], out: &mut Vec<u8>) {
     for &byte in s {
-        out.put_u8(byte);
+        out.push(byte);
         if byte == 0 {
-            out.put_u8(1);
+            out.push(1);
         }
     }
-    out.put_slice(&[0, 0]);
+    out.extend_from_slice(&[0, 0]);
 }
 
 fn take_escaped<'a>(b: &mut &'a [u8]) -> Result<Cow<'a, [u8]>> {
@@ -747,10 +783,10 @@ fn escaped_size(s: &[u8]) -> usize {
 macro_rules! impl_str_codec {
     ($($t:ty),* $(,)?) => {$(
         impl Codec for $t {
-            fn encode(&self, out: &mut impl BufMut) {
+            fn encode(&self, out: &mut Vec<u8>) {
                 let len = u32::try_from(self.len()).expect("string too long");
                 len.encode(out);
-                out.put_slice(self.as_bytes());
+                out.extend_from_slice(self.as_bytes());
             }
             fn decode(b: &mut &[u8]) -> Result<Self> {
                 let len = u32::decode(b)? as usize;
@@ -763,7 +799,7 @@ macro_rules! impl_str_codec {
             }
         }
         impl OrderedCodec for $t {
-            fn encode_ordered(&self, out: &mut impl BufMut) {
+            fn encode_ordered(&self, out: &mut Vec<u8>) {
                 put_escaped(self.as_bytes(), out);
             }
             fn decode_ordered(b: &mut &[u8]) -> Result<Self> {
@@ -791,7 +827,7 @@ macro_rules! impl_tuple_codec {
             fn layout(l: &mut LayoutHash) { $( $name::layout(l); )+ }
         }
         impl<$($name: Codec),+> Codec for ($($name,)+) {
-            fn encode(&self, out: &mut impl BufMut) { $( self.$idx.encode(out); )+ }
+            fn encode(&self, out: &mut Vec<u8>) { $( self.$idx.encode(out); )+ }
             fn decode(b: &mut &[u8]) -> Result<Self> {
                 Ok(($( <$name as Codec>::decode(b)?, )+))
             }
@@ -800,7 +836,7 @@ macro_rules! impl_tuple_codec {
             }
         }
         impl<$($name: OrderedCodec),+> OrderedCodec for ($($name,)+) {
-            fn encode_ordered(&self, out: &mut impl BufMut) { $( self.$idx.encode_ordered(out); )+ }
+            fn encode_ordered(&self, out: &mut Vec<u8>) { $( self.$idx.encode_ordered(out); )+ }
             fn decode_ordered(b: &mut &[u8]) -> Result<Self> {
                 Ok(($( <$name as OrderedCodec>::decode_ordered(b)?, )+))
             }
@@ -832,7 +868,7 @@ impl<T: ResidentSize> ResidentSize for std::cmp::Reverse<T> {
 
 /// Stored as `T` is.
 impl<T: Codec> Codec for std::cmp::Reverse<T> {
-    fn encode(&self, out: &mut impl BufMut) {
+    fn encode(&self, out: &mut Vec<u8>) {
         self.0.encode(out)
     }
     fn decode(b: &mut &[u8]) -> Result<Self> {
@@ -850,13 +886,13 @@ impl<T: Codec> Codec for std::cmp::Reverse<T> {
 /// values first differ at a byte inside both, and complementing that
 /// byte reverses the comparison, whatever follows in a composite key.
 impl<T: OrderedCodec> OrderedCodec for std::cmp::Reverse<T> {
-    fn encode_ordered(&self, out: &mut impl BufMut) {
+    fn encode_ordered(&self, out: &mut Vec<u8>) {
         let mut inner = Vec::with_capacity(self.0.encode_ordered_size());
         self.0.encode_ordered(&mut inner);
         for byte in &mut inner {
             *byte = !*byte;
         }
-        out.put_slice(&inner);
+        out.extend_from_slice(&inner);
     }
     fn decode_ordered(b: &mut &[u8]) -> Result<Self> {
         // T's decoder reads plain bytes and stops where its encoding
@@ -952,5 +988,56 @@ mod resident_size_tests {
 
         let pair = (Box::<str>::from("hello"), 3i32);
         assert_eq!(pair.resident_size(), size_of::<(Box<str>, i32)>() + 5);
+    }
+}
+
+#[cfg(test)]
+mod bytes_key_tests {
+    use super::*;
+
+    fn ordered<T: OrderedCodec>(v: &T) -> Vec<u8> {
+        let mut out = Vec::new();
+        v.encode_ordered(&mut out);
+        assert_eq!(out.len(), v.encode_ordered_size());
+        out
+    }
+
+    #[test]
+    fn a_byte_vector_key_costs_its_length_and_sorts_as_the_vector_does() {
+        assert_eq!(ordered(&vec![7u8; 100]).len(), 102);
+        // a list of anything else still marks each element
+        assert_eq!(ordered(&vec![7u16; 100]).len(), 301);
+
+        // zeros, 0x01 after a zero, prefixes of one another, and a
+        // field after the bytes whose first byte could be mistaken for
+        // part of them
+        let bytes: [&[u8]; 9] = [
+            &[],
+            &[0],
+            &[0, 0],
+            &[0, 1],
+            &[1],
+            &[1, 0],
+            &[1, 0, 255],
+            &[255],
+            &[255, 255],
+        ];
+        let mut keys: Vec<(Vec<u8>, u8)> = Vec::new();
+        for b in bytes {
+            for after in [0u8, 1, 255] {
+                keys.push((b.to_vec(), after));
+            }
+        }
+        let mut by_value = keys.clone();
+        by_value.sort();
+        let mut by_bytes = keys.clone();
+        by_bytes.sort_by_key(ordered);
+        assert_eq!(by_value, by_bytes);
+        for key in &keys {
+            let enc = ordered(key);
+            let mut rest = &enc[..];
+            assert_eq!(&<(Vec<u8>, u8)>::decode_ordered(&mut rest).unwrap(), key);
+            assert!(rest.is_empty());
+        }
     }
 }

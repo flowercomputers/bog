@@ -35,8 +35,10 @@ pub(super) struct KeyspaceDecl {
         fn(&mut Option<Box<dyn Any + Send + Sync>>, &[u8]) -> Result<(), DecodeError>,
     /// Merge this keyspace's trees, newest first, into one sorted run of
     /// encoded rows.
-    pub(super) write_run:
-        fn(&[&(dyn Any + Send + Sync)], &mut dyn FnMut(&[u8], &[u8]) -> Result<()>) -> Result<()>,
+    pub(super) write_run: fn(
+        &[&(dyn Any + Send + Sync)],
+        &mut dyn FnMut(&[u8], Option<&[u8]>) -> Result<()>,
+    ) -> Result<()>,
     /// Estimated resident bytes of one of this keyspace's trees.
     pub(super) measure: fn(&(dyn Any + Send + Sync)) -> usize,
     /// Fold trees, oldest first, into one; see [`fold_trees`].
@@ -45,18 +47,23 @@ pub(super) struct KeyspaceDecl {
     pub(super) fold_into: fn(&mut LayerTree, LayerTree, bool) -> Result<(), LayerTree>,
     /// For an additive keyspace: add an encoded amount to another,
     /// replacing it; false when they sum to nothing.
-    pub(super) add_encoded: Option<fn(&mut Vec<u8>, &[u8]) -> Result<bool, DecodeError>>,
+    pub(super) add_encoded:
+        Option<fn(&mut Vec<u8>, &mut bool, Option<&[u8]>) -> Result<bool, DecodeError>>,
     /// Run indexes, in slot order.
     pub(super) indexes: Vec<IndexKind>,
 }
 
-pub(super) fn add_encoded<M: Merge>(sum: &mut Vec<u8>, amount: &[u8]) -> Result<bool, DecodeError>
+pub(super) fn add_encoded<M: Merge>(
+    sum: &mut Vec<u8>,
+    present: &mut bool,
+    amount: Option<&[u8]>,
+) -> Result<bool, DecodeError>
 where
     M::Value: Codec,
 {
     let total = match (
-        decode_all::<Option<M::Value>>(sum)?,
-        decode_all::<Option<M::Value>>(amount)?,
+        present.then(|| decode_all::<M::Value>(sum)).transpose()?,
+        amount.map(decode_all::<M::Value>).transpose()?,
     ) {
         (Some(mut a), Some(b)) => {
             M::add(&mut a, &b);
@@ -65,7 +72,10 @@ where
         (a, b) => a.or(b),
     };
     sum.clear();
-    total.encode(sum);
+    *present = total.is_some();
+    if let Some(total) = &total {
+        total.encode(sum);
+    }
     Ok(total.as_ref().is_some_and(|t| !M::consider_delete(t)))
 }
 
@@ -269,7 +279,7 @@ where
 /// if they sum to nothing.
 pub(super) fn write_run<K, M>(
     trees: &[&(dyn Any + Send + Sync)],
-    rows: &mut dyn FnMut(&[u8], &[u8]) -> Result<()>,
+    rows: &mut dyn FnMut(&[u8], Option<&[u8]>) -> Result<()>,
 ) -> Result<()>
 where
     K: OrderedCodec + Send + Sync + 'static,
@@ -315,16 +325,24 @@ where
             if sum.as_ref().is_none_or(M::consider_delete) {
                 continue;
             }
-            sum.encode(&mut value);
+            if let Some(sum) = &sum {
+                sum.encode(&mut value);
+            }
         } else {
             for it in its.iter_mut() {
                 it.next_if(|(other, _)| *other == k);
             }
             // tombstones stay: older checkpoints below still hold the key
-            v.encode(&mut value);
+            if let Some(v) = v {
+                v.encode(&mut value);
+            } else {
+                k.encode_ordered(&mut key);
+                rows(&key, None)?;
+                continue;
+            }
         }
         k.encode_ordered(&mut key);
-        rows(&key, &value)?;
+        rows(&key, Some(&value))?;
     }
     Ok(())
 }

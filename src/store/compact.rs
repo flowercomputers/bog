@@ -127,7 +127,8 @@ impl Shared {
                 key.clear();
                 key.extend_from_slice(k);
                 value.clear();
-                value.extend_from_slice(v);
+                let mut present = v.is_some();
+                value.extend_from_slice(v.unwrap_or_default());
                 cursors[w].advance()?;
                 // older tables holding the key are shadowed or, in an
                 // additive keyspace, add to it
@@ -135,7 +136,7 @@ impl Shared {
                 for c in &mut cursors {
                     if let Some((_, amount)) = c.current().filter(|(k, _)| *k == &key[..]) {
                         if let Some(add) = add {
-                            live = add(&mut value, amount).map_err(|e| {
+                            live = add(&mut value, &mut present, amount).map_err(|e| {
                                 Error::corrupt(c.path(), 0, format!("keyspace {ks}: {e}"))
                             })?;
                         }
@@ -145,9 +146,10 @@ impl Shared {
                 if !live {
                     continue;
                 }
-                if !(drop_tombstones && value == TOMBSTONE) {
-                    indexing.push(&key, &value, &path)?;
-                    out.push(&key, &value)?;
+                if present || !drop_tombstones {
+                    let value = present.then_some(&value[..]);
+                    indexing.push(&key, value, &path)?;
+                    out.push(&key, value)?;
                 }
             }
             indexing.seal(&mut out, &mut built)?;
@@ -229,7 +231,7 @@ impl RunIndexing {
         }
     }
 
-    pub(super) fn push(&mut self, key: &[u8], value: &[u8], path: &Path) -> Result<()> {
+    pub(super) fn push(&mut self, key: &[u8], value: Option<&[u8]>, path: &Path) -> Result<()> {
         for (_, b) in &mut self.builders {
             b.push(key, value)
                 .map_err(|e| Error::corrupt(path, 0, format!("keyspace {}: {e}", self.ks)))?;

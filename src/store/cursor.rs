@@ -330,7 +330,7 @@ where
                 let bad = |e| Error::corrupt(cursor.path(), 0, format!("keyspace {ks}: {e}"));
                 Some((
                     decode_all_ordered::<K>(k).map_err(bad)?,
-                    decode_all::<Option<M::Value>>(v).map_err(bad)?,
+                    v.map(decode_all::<M::Value>).transpose().map_err(bad)?,
                 ))
             }
         };

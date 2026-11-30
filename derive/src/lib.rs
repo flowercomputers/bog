@@ -223,7 +223,7 @@ pub fn derive_codec(input: TokenStream) -> TokenStream {
             }
         }
         impl #impl_g #codec::Codec for #name #ty_g #where_c {
-            fn encode(&self, __out: &mut impl #codec::BufMut) {
+            fn encode(&self, __out: &mut ::std::vec::Vec<u8>) {
                 #encode
             }
             fn decode(__input: &mut &[u8]) -> #codec::Result<Self> {
@@ -234,7 +234,7 @@ pub fn derive_codec(input: TokenStream) -> TokenStream {
             }
         }
         impl #impl_g #codec::OrderedCodec for #name #ty_g #where_c {
-            fn encode_ordered(&self, __out: &mut impl #codec::BufMut) {
+            fn encode_ordered(&self, __out: &mut ::std::vec::Vec<u8>) {
                 #encode_ordered
             }
             fn decode_ordered(__input: &mut &[u8]) -> #codec::Result<Self> {

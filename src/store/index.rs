@@ -83,7 +83,7 @@ pub(crate) type Aux = Option<Arc<dyn Any + Send + Sync>>;
 
 /// Builds one index from encoded rows.
 pub(crate) trait EncodedBuilder: Send {
-    fn push(&mut self, key: &[u8], value: &[u8]) -> Result<(), DecodeError>;
+    fn push(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<(), DecodeError>;
     /// The index, and its frame if it encodes.
     fn finish(self: Box<Self>) -> (Aux, Option<Vec<u8>>);
 }
@@ -146,9 +146,9 @@ where
     V: Codec + Send + Sync + 'static,
     I: RunIndex<K, V>,
 {
-    fn push(&mut self, key: &[u8], value: &[u8]) -> Result<(), DecodeError> {
+    fn push(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<(), DecodeError> {
         let k = decode_all_ordered::<K>(key)?;
-        let v = decode_all::<Option<V>>(value)?;
+        let v = value.map(decode_all::<V>).transpose()?;
         self.0.push(&k, v.as_ref());
         Ok(())
     }
@@ -314,7 +314,9 @@ where
                 key.encode_ordered(&mut probe);
                 match table.get(*ks, &probe, cache)? {
                     None => Ok(None),
-                    Some((block, range)) => decode_all::<Option<M::Value>>(&block[range])
+                    Some((block, range)) => range
+                        .map(|r| decode_all::<M::Value>(&block[r]))
+                        .transpose()
                         .map(Some)
                         .map_err(|e| {
                             Error::corrupt(table.path(), 0, format!("keyspace {ks}: {e}"))

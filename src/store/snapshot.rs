@@ -69,9 +69,12 @@ impl<'s> Snapshot<'s> {
             key.encode_ordered(&mut probe);
             for table in tables {
                 if let Some((block, range)) = table.get(ks, &probe, &self.store.cache)? {
-                    let value = decode_all::<Option<M::Value>>(&block[range]).map_err(|e| {
-                        Error::corrupt(table.path(), 0, format!("keyspace {ks}: {e}"))
-                    })?;
+                    let value = range
+                        .map(|r| decode_all::<M::Value>(&block[r]))
+                        .transpose()
+                        .map_err(|e| {
+                            Error::corrupt(table.path(), 0, format!("keyspace {ks}: {e}"))
+                        })?;
                     if !M::ADDITIVE {
                         return Ok(value.map(Cow::Owned));
                     }
@@ -290,7 +293,7 @@ impl<'a, K: OrderedCodec, V: Codec + Clone> Lookup<'a, K, V> {
             if let Some((k, v)) = t.current()
                 && k == &self.probe[..]
             {
-                let v = decode_all::<Option<V>>(v).map_err(|e| {
+                let v = v.map(decode_all::<V>).transpose().map_err(|e| {
                     Error::corrupt(t.path(), 0, format!("keyspace {}: {e}", self.ks))
                 })?;
                 return Ok(v.map(Cow::Owned));

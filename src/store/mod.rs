@@ -66,7 +66,7 @@ use crate::{
     store::manifest::{Checkpoint, InstallError, MANIFEST_TMP, Manifest, Segment},
     store::merge::Merge,
     store::subscribe::{Publish, Senders, Subscription},
-    store::table::{BlockCache, DEFAULT_BLOCK_SIZE, TOMBSTONE, Table, TableBuilder, TableCursor},
+    store::table::{BlockCache, DEFAULT_BLOCK_SIZE, Table, TableBuilder, TableCursor},
     store::txn::{KeyspaceId, OverlayRun, TxState, WriteTx},
 };
 

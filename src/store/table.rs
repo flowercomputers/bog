@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! magic "bogsst\0\0"
-//! data block*      entries, then crc32 of the entries
+//! data block*      entries, restart offsets, then crc32 of both
 //! index frame*     a run index's encoding, then crc32 of it
 //! index            per keyspace: the offset, length and first key of each
 //!                  block; then, optionally, the keyspace, name, offset and
@@ -15,9 +15,17 @@
 //! footer           index offset u64 | index len u64 | epoch u64 | index crc32 | magic
 //! ```
 //!
-//! An entry is `key len u32 | key | value len u32 | value`, the value being
-//! the encoded `Option<V>`: a tombstone is `None`, the single byte `0`. All
-//! integers are little endian.
+//! An entry is `shared | unshared | value | key suffix | value bytes`, the
+//! first three being varints. A key is stored as the bytes it does not
+//! share with the key before it: `shared` counts the bytes it does,
+//! `unshared` the bytes that follow. `value` is the length of the encoded
+//! value shifted left one bit, or `1` for a tombstone, which has no bytes.
+//!
+//! Every [`RESTART_EVERY`]th entry of a block is a restart: it shares
+//! nothing, so its key is whole. A block ends with the offset of each
+//! restart and their count, as `u32`s, so a point read finds its restart
+//! by binary search and walks at most `RESTART_EVERY` entries from it.
+//! Fixed-width integers are little endian.
 //!
 //! Opening a table reads only its footer and index. Data blocks are read on
 //! demand, through a [`BlockCache`] shared by every table in the store for
@@ -38,6 +46,8 @@ use std::{
     },
 };
 
+use smallvec::SmallVec;
+
 use crate::hash::{Fixed, Map};
 use crate::{
     error::{Error, IoContext, Result},
@@ -48,8 +58,39 @@ const MAGIC: &[u8; 8] = b"bogsst\0\0";
 const FOOTER: usize = 8 + 8 + 8 + 4 + 8;
 /// The default block size: a block is cut once its entries reach this.
 pub(crate) const DEFAULT_BLOCK_SIZE: usize = 4096;
-/// The encoded value of a tombstone, `None::<V>`.
-pub(crate) const TOMBSTONE: &[u8] = &[0];
+/// Entries between restarts: the most a point read walks in a block.
+const RESTART_EVERY: usize = 16;
+
+fn put_varint(out: &mut Vec<u8>, mut n: u64) {
+    while n >= 0x80 {
+        out.push(n as u8 | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+/// The varint at `*at` in `b[..end]`, moving `at` past it.
+#[inline]
+fn take_varint(b: &[u8], end: usize, at: &mut usize) -> Option<u64> {
+    let mut n = 0u64;
+    let mut shift = 0;
+    loop {
+        if *at >= end || shift > 63 {
+            return None;
+        }
+        let byte = b[*at];
+        *at += 1;
+        n |= ((byte & 0x7f) as u64) << shift;
+        if byte < 0x80 {
+            return Some(n);
+        }
+        shift += 7;
+    }
+}
+
+fn shared_prefix(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
 
 struct BlockHandle {
     offset: u64,
@@ -69,6 +110,12 @@ pub(crate) struct TableBuilder {
     frames: Vec<(u64, String, u64, u32)>,
     block: Vec<u8>,
     block_first: Option<Vec<u8>>,
+    /// Where each restart of the open block begins.
+    restarts: Vec<u32>,
+    /// Entries since the last restart.
+    since_restart: usize,
+    /// The key last pushed to the open block.
+    last_key: Vec<u8>,
 }
 
 impl TableBuilder {
@@ -91,6 +138,9 @@ impl TableBuilder {
             frames: Vec::new(),
             block: Vec::with_capacity(block_size * 2),
             block_first: None,
+            restarts: Vec::new(),
+            since_restart: 0,
+            last_key: Vec::new(),
         })
     }
 
@@ -103,15 +153,29 @@ impl TableBuilder {
         Ok(())
     }
 
-    pub fn push(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+    /// Add a row: its encoded key and value, or `None` for a tombstone.
+    pub fn push(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
         assert!(!self.index.is_empty(), "push before begin_keyspace");
         if self.block_first.is_none() {
             self.block_first = Some(key.to_vec());
         }
-        self.block.extend((key.len() as u32).to_le_bytes());
-        self.block.extend(key);
-        self.block.extend((value.len() as u32).to_le_bytes());
-        self.block.extend(value);
+        let shared = if self.restarts.is_empty() || self.since_restart == RESTART_EVERY {
+            self.restarts.push(self.block.len() as u32);
+            self.since_restart = 0;
+            0
+        } else {
+            shared_prefix(&self.last_key, key)
+        };
+        self.since_restart += 1;
+        put_varint(&mut self.block, shared as u64);
+        put_varint(&mut self.block, (key.len() - shared) as u64);
+        put_varint(&mut self.block, value.map_or(1, |v| (v.len() as u64) << 1));
+        self.block.extend_from_slice(&key[shared..]);
+        if let Some(value) = value {
+            self.block.extend_from_slice(value);
+        }
+        self.last_key.clear();
+        self.last_key.extend_from_slice(key);
         if self.block.len() >= self.block_size {
             self.cut_block()?;
         }
@@ -136,6 +200,13 @@ impl TableBuilder {
         let Some(first_key) = self.block_first.take() else {
             return Ok(());
         };
+        for at in &self.restarts {
+            self.block.extend(at.to_le_bytes());
+        }
+        self.block
+            .extend((self.restarts.len() as u32).to_le_bytes());
+        self.restarts.clear();
+        self.since_restart = 0;
         self.block
             .extend(crc32fast::hash(&self.block).to_le_bytes());
         self.out
@@ -239,24 +310,86 @@ impl Reader<'_> {
     }
 }
 
-/// One entry of a verified block: key and value ranges, and where the next
-/// entry starts. `None` at the end of the block.
-fn entry_at(block: &[u8], at: usize) -> Result<Option<(Range<usize>, Range<usize>, usize)>, usize> {
-    if at == block.len() {
+/// One entry of a verified block.
+struct Entry {
+    /// Bytes of the key shared with the entry before.
+    shared: usize,
+    /// The rest of the key.
+    suffix: Range<usize>,
+    /// The value, or `None` for a tombstone.
+    value: Option<Range<usize>>,
+    /// Where the next entry starts.
+    next: usize,
+}
+
+/// Where a block's entries end and how many restarts follow them. An
+/// error is the offset that makes no sense.
+fn block_layout(block: &[u8]) -> Result<(usize, usize), usize> {
+    let count_at = block.len().checked_sub(4).ok_or(0usize)?;
+    let count = u32::from_le_bytes(block[count_at..].try_into().unwrap()) as usize;
+    let end = count
+        .checked_mul(4)
+        .and_then(|bytes| count_at.checked_sub(bytes))
+        .ok_or(count_at)?;
+    Ok((end, count))
+}
+
+/// The entry at `at` in a block whose entries end at `end`, or `None` at
+/// the end. An error is the offset that makes no sense.
+#[inline]
+fn entry_at(block: &[u8], end: usize, at: usize) -> Result<Option<Entry>, usize> {
+    if at == end {
         return Ok(None);
     }
-    let field = |at: usize| -> Result<(Range<usize>, usize), usize> {
-        let len_end = at.checked_add(4).filter(|&e| e <= block.len()).ok_or(at)?;
-        let len = u32::from_le_bytes(block[at..len_end].try_into().unwrap()) as usize;
-        let end = len_end
-            .checked_add(len)
-            .filter(|&e| e <= block.len())
-            .ok_or(len_end)?;
-        Ok((len_end..end, end))
+    let mut p = at;
+    let shared = take_varint(block, end, &mut p).ok_or(at)? as usize;
+    let unshared = take_varint(block, end, &mut p).ok_or(at)? as usize;
+    let value = take_varint(block, end, &mut p).ok_or(at)?;
+    let key_end = p.checked_add(unshared).filter(|&e| e <= end).ok_or(p)?;
+    let (value, next) = if value & 1 == 1 {
+        (None, key_end)
+    } else {
+        let value_end = key_end
+            .checked_add((value >> 1) as usize)
+            .filter(|&e| e <= end)
+            .ok_or(key_end)?;
+        (Some(key_end..value_end), value_end)
     };
-    let (key, at) = field(at)?;
-    let (value, next) = field(at)?;
-    Ok(Some((key, value, next)))
+    Ok(Some(Entry {
+        shared,
+        suffix: p..key_end,
+        value,
+        next,
+    }))
+}
+
+/// The offset of the last of a block's `restarts` whose key is at or
+/// before `probe`; `None` if the block's first key is past it.
+fn restart_before(
+    block: &[u8],
+    end: usize,
+    restarts: usize,
+    probe: &[u8],
+) -> Result<Option<usize>, usize> {
+    let offset = |i: usize| {
+        let at = end + 4 * i;
+        u32::from_le_bytes(block[at..at + 4].try_into().unwrap()) as usize
+    };
+    // restarts below `lo` are at or before the probe, those from `hi` past it
+    let (mut lo, mut hi) = (0, restarts);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let at = offset(mid);
+        let entry = entry_at(block, end, at)?
+            .filter(|e| e.shared == 0)
+            .ok_or(at)?;
+        if &block[entry.suffix] <= probe {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(lo.checked_sub(1).map(offset))
 }
 
 impl Table {
@@ -429,13 +562,14 @@ impl Table {
 
     /// The encoded value stored for `key` in keyspace `ks`, as a block and
     /// the value's byte range within it. `None` if this table does not
-    /// mention the key; a tombstone is a hit whose value is [`TOMBSTONE`].
+    /// mention the key; a tombstone is a hit with no range.
+    #[allow(clippy::type_complexity)]
     pub fn get(
         &self,
         ks: u64,
         key: &[u8],
         cache: &BlockCache,
-    ) -> Result<Option<(Arc<[u8]>, Range<usize>)>> {
+    ) -> Result<Option<(Arc<[u8]>, Option<Range<usize>>)>> {
         let Some(blocks) = self.index.get(&ks) else {
             return Ok(None);
         };
@@ -446,18 +580,26 @@ impl Table {
             return Ok(None);
         };
         let block = self.block(handle, Some(cache))?;
-        let mut at = 0;
+        let bad = |o| self.bad_entry(handle, o);
+        let (end, restarts) = block_layout(&block).map_err(bad)?;
         let mut found = None;
-        while let Some((k, v, next)) =
-            entry_at(&block, at).map_err(|o| self.bad_entry(handle, o))?
-        {
-            match block[k].cmp(key) {
-                std::cmp::Ordering::Less => at = next,
-                std::cmp::Ordering::Equal => {
-                    found = Some(v);
-                    break;
+        // and in it, the run after the last restart at or before the key
+        if let Some(mut at) = restart_before(&block, end, restarts, key).map_err(bad)? {
+            let mut cur: SmallVec<[u8; 64]> = SmallVec::new();
+            while let Some(e) = entry_at(&block, end, at).map_err(bad)? {
+                if e.shared > cur.len() {
+                    return Err(bad(at));
                 }
-                std::cmp::Ordering::Greater => break,
+                cur.truncate(e.shared);
+                cur.extend_from_slice(&block[e.suffix]);
+                match cur[..].cmp(key) {
+                    std::cmp::Ordering::Less => at = e.next,
+                    std::cmp::Ordering::Equal => {
+                        found = Some(e.value);
+                        break;
+                    }
+                    std::cmp::Ordering::Greater => break,
+                }
             }
         }
         cache.probed(found.is_some());
@@ -497,16 +639,21 @@ impl Table {
             cache,
             bi: 0,
             block: None,
+            end: 0,
+            restarts: 0,
+            key: Vec::new(),
             cur: None,
+            at: 0,
             started: false,
             entries: Vec::new(),
+            keys: Vec::new(),
             ei: 0,
         }
     }
 }
 
-/// Walks one keyspace of a table in key order, a block at a time. It only
-/// moves forward.
+/// Walks one keyspace of a table in key order, a block at a time, forward
+/// or backward.
 pub(crate) struct TableCursor<'a> {
     table: &'a Table,
     blocks: &'a [BlockHandle],
@@ -514,12 +661,23 @@ pub(crate) struct TableCursor<'a> {
     /// The loaded block's index; `blocks.len()` once exhausted.
     bi: usize,
     block: Option<Arc<[u8]>>,
-    /// The current entry: key range, value range, next entry's offset.
-    cur: Option<(Range<usize>, Range<usize>, usize)>,
+    /// Where the loaded block's entries end, and its restart count.
+    end: usize,
+    restarts: usize,
+    /// The current entry's key, whole.
+    key: Vec<u8>,
+    /// The current entry: its value's range, `None` for a tombstone, and
+    /// the next entry's offset.
+    cur: Option<(Option<Range<usize>>, usize)>,
+    /// Where the current entry starts, walking forward; past everything
+    /// when walking backward, so a forward seek never jumps from there.
+    at: usize,
     started: bool,
-    /// Walking backward: every entry of the loaded block, and the
-    /// current one's index.
-    entries: Vec<(Range<usize>, Range<usize>, usize)>,
+    /// Walking backward: every entry of the loaded block, as its key's
+    /// range in `keys`, its value's range and the next entry's offset;
+    /// and the current one's index.
+    entries: Vec<(Range<usize>, Option<Range<usize>>, usize)>,
+    keys: Vec<u8>,
     ei: usize,
 }
 
@@ -528,11 +686,11 @@ impl<'a> TableCursor<'a> {
         &self.table.path
     }
 
-    /// The current entry's encoded key and value.
-    pub fn current(&self) -> Option<(&[u8], &[u8])> {
-        let (k, v, _) = self.cur.as_ref()?;
+    /// The current entry's encoded key and value; no value is a tombstone.
+    pub fn current(&self) -> Option<(&[u8], Option<&[u8]>)> {
+        let (value, _) = self.cur.as_ref()?;
         let block = self.block.as_deref()?;
-        Some((&block[k.clone()], &block[v.clone()]))
+        Some((&self.key, value.clone().map(|v| &block[v])))
     }
 
     /// Move to the first entry, if not yet started.
@@ -548,7 +706,7 @@ impl<'a> TableCursor<'a> {
     pub fn advance(&mut self) -> Result<()> {
         self.start()?;
         match self.cur.take() {
-            Some((_, _, next)) => self.read_from(next),
+            Some((_, next)) => self.read_from(next),
             None => Ok(()),
         }
     }
@@ -569,6 +727,18 @@ impl<'a> TableCursor<'a> {
             .max(self.bi);
         if target != self.bi {
             self.load(target)?;
+        }
+        // and in it, the last restart at or before the probe, if that is
+        // ahead of here
+        if self.cur.is_some()
+            && let Some(block) = self.block.as_deref()
+        {
+            let restart = restart_before(block, self.end, self.restarts, probe)
+                .map_err(|o| self.table.bad_entry(&self.blocks[self.bi], o))?;
+            if let Some(at) = restart.filter(|&at| at > self.at) {
+                self.key.clear();
+                self.read_from(at)?;
+            }
         }
         while self.current().is_some_and(|(k, _)| k < probe) {
             self.advance()?;
@@ -592,8 +762,7 @@ impl<'a> TableCursor<'a> {
             return Ok(());
         }
         if self.ei > 0 {
-            self.ei -= 1;
-            self.cur = Some(self.entries[self.ei].clone());
+            self.set_back(self.ei - 1);
             Ok(())
         } else {
             self.load_back(self.bi.checked_sub(1))
@@ -626,6 +795,27 @@ impl<'a> TableCursor<'a> {
         Ok(())
     }
 
+    /// Make entry `ei` of the block loaded for walking backward current.
+    fn set_back(&mut self, ei: usize) {
+        let (key, value, next) = self.entries[ei].clone();
+        self.ei = ei;
+        self.key.clear();
+        self.key.extend_from_slice(&self.keys[key]);
+        self.cur = Some((value, next));
+        self.at = usize::MAX;
+    }
+
+    /// Read block `bi`: its bytes and where its entries end.
+    fn open_block(&mut self, bi: usize) -> Result<()> {
+        let handle = &self.blocks[bi];
+        let block = self.table.block(handle, self.cache)?;
+        let (end, restarts) = block_layout(&block).map_err(|o| self.table.bad_entry(handle, o))?;
+        self.block = Some(block);
+        self.end = end;
+        self.restarts = restarts;
+        Ok(())
+    }
+
     /// Load block `bi` and position at its last entry, moving to earlier
     /// blocks if it is empty; with `None`, there is nothing before.
     fn load_back(&mut self, mut bi: Option<usize>) -> Result<()> {
@@ -633,18 +823,28 @@ impl<'a> TableCursor<'a> {
         self.block = None;
         while let Some(i) = bi {
             self.bi = i;
-            let handle = &self.blocks[i];
-            let block = self.table.block(handle, self.cache)?;
+            self.open_block(i)?;
+            let block = self.block.as_deref().expect("just opened");
+            // keys build on the ones before them, so the block is read
+            // from its start and every key kept
             self.entries.clear();
+            self.keys.clear();
+            self.key.clear();
             let mut at = 0;
-            while let Some(e) = entry_at(&block, at).map_err(|o| self.table.bad_entry(handle, o))? {
-                at = e.2;
-                self.entries.push(e);
+            while let Some(e) = entry_at(block, self.end, at)
+                .ok()
+                .filter(|e| e.as_ref().is_none_or(|e| e.shared <= self.key.len()))
+                .ok_or_else(|| self.table.bad_entry(&self.blocks[i], at))?
+            {
+                self.key.truncate(e.shared);
+                self.key.extend_from_slice(&block[e.suffix]);
+                let start = self.keys.len();
+                self.keys.extend_from_slice(&self.key);
+                self.entries.push((start..self.keys.len(), e.value, e.next));
+                at = e.next;
             }
-            self.block = Some(block);
             if let Some(last) = self.entries.len().checked_sub(1) {
-                self.ei = last;
-                self.cur = Some(self.entries[last].clone());
+                self.set_back(last);
                 return Ok(());
             }
             bi = i.checked_sub(1);
@@ -658,24 +858,31 @@ impl<'a> TableCursor<'a> {
         self.bi = bi;
         self.cur = None;
         self.block = None;
-        if let Some(handle) = self.blocks.get(bi) {
-            self.block = Some(self.table.block(handle, self.cache)?);
+        if bi < self.blocks.len() {
+            self.open_block(bi)?;
+            self.key.clear();
             self.read_from(0)?;
         }
         Ok(())
     }
 
-    /// Read the entry at `at` in the loaded block, or move to the next block.
+    /// Read the entry at `at` in the loaded block, or move to the next
+    /// block. The key held must be that of the entry before, or empty at
+    /// a restart.
     fn read_from(&mut self, at: usize) -> Result<()> {
         let Some(block) = self.block.as_deref() else {
             return Ok(());
         };
-        match entry_at(block, at) {
-            Ok(Some(entry)) => {
-                self.cur = Some(entry);
+        match entry_at(block, self.end, at) {
+            Ok(Some(e)) if e.shared <= self.key.len() => {
+                self.key.truncate(e.shared);
+                self.key.extend_from_slice(&block[e.suffix]);
+                self.cur = Some((e.value, e.next));
+                self.at = at;
                 Ok(())
             }
             Ok(None) => self.load(self.bi + 1),
+            Ok(Some(_)) => Err(self.table.bad_entry(&self.blocks[self.bi], at)),
             Err(o) => Err(self.table.bad_entry(&self.blocks[self.bi], o)),
         }
     }
@@ -910,10 +1117,10 @@ mod tests {
         let mut b = TableBuilder::create(path, DEFAULT_BLOCK_SIZE).unwrap();
         b.begin_keyspace(1).unwrap();
         for i in (0..2000).step_by(2) {
-            b.push(&key(i), &[1, i as u8]).unwrap();
+            b.push(&key(i), Some(&[1, i as u8])).unwrap();
         }
         b.begin_keyspace(5).unwrap();
-        b.push(&key(7), TOMBSTONE).unwrap();
+        b.push(&key(7), None).unwrap();
         b.finish(42).unwrap();
     }
 
@@ -929,14 +1136,14 @@ mod tests {
         let get = |ks, k| {
             t.get(ks, &key(k), &cache)
                 .unwrap()
-                .map(|(b, r)| b[r].to_vec())
+                .map(|(b, r)| r.map(|r| b[r].to_vec()))
         };
         for i in 0..2000 {
-            let want = (i % 2 == 0).then(|| vec![1, i as u8]);
+            let want = (i % 2 == 0).then(|| Some(vec![1, i as u8]));
             assert_eq!(get(1, i), want, "key {i}");
         }
         assert_eq!(get(1, 5000), None, "past the end");
-        assert_eq!(get(5, 7), Some(TOMBSTONE.to_vec()), "tombstone is a hit");
+        assert_eq!(get(5, 7), Some(None), "tombstone is a hit");
         assert_eq!(get(5, 6), None, "before the first key");
         assert_eq!(get(9, 0), None, "unknown keyspace");
         std::fs::remove_file(&path).unwrap();
@@ -1094,12 +1301,12 @@ mod tests {
         let mut b = TableBuilder::create(&path, DEFAULT_BLOCK_SIZE).unwrap();
         b.begin_keyspace(1).unwrap();
         for i in 0..300 {
-            b.push(&key(i), &[1, i as u8]).unwrap();
+            b.push(&key(i), Some(&[1, i as u8])).unwrap();
         }
         b.index_frame(1, "zone", b"zone frame").unwrap();
         b.index_frame(1, "other", b"").unwrap();
         b.begin_keyspace(2).unwrap();
-        b.push(&key(0), TOMBSTONE).unwrap();
+        b.push(&key(0), None).unwrap();
         b.finish(9).unwrap();
 
         let t = Table::open(&path, 1).unwrap();
@@ -1157,5 +1364,189 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         assert!(matches!(Table::open(&path, 1), Err(Error::Corrupt { .. })));
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Rows whose keys share long prefixes and differ in length, as a
+    /// group's do, with tombstones and empty values among them.
+    fn grouped_rows() -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        let mut rows = Vec::new();
+        for group in 0..40u32 {
+            let prefix = format!("group-{group:04}/").into_bytes();
+            // a key that is a prefix of the ones after it
+            rows.push((prefix.clone(), Some(Vec::new())));
+            for member in 0..(group * 7 % 90) {
+                let mut key = prefix.clone();
+                key.extend(format!("{member:03}").bytes());
+                key.extend(std::iter::repeat_n(b'x', (member % 5) as usize * 30));
+                let value = match member % 4 {
+                    0 => None,
+                    1 => Some(Vec::new()),
+                    _ => Some(vec![member as u8; (member % 11) as usize]),
+                };
+                rows.push((key, value));
+            }
+        }
+        rows.sort();
+        rows
+    }
+
+    #[test]
+    fn keys_sharing_prefixes_read_back_whole_in_both_directions() {
+        // small blocks, so restarts and block boundaries fall everywhere
+        for block_size in [64, 300, DEFAULT_BLOCK_SIZE] {
+            let path = tmp(&format!("prefix-{block_size}"));
+            let rows = grouped_rows();
+            let mut b = TableBuilder::create(&path, block_size).unwrap();
+            b.begin_keyspace(3).unwrap();
+            for (k, v) in &rows {
+                b.push(k, v.as_deref()).unwrap();
+            }
+            b.finish(1).unwrap();
+            let t = Table::open(&path, 1).unwrap();
+            let cache = BlockCache::new(1 << 20);
+
+            // point reads: every key, and keys that are not there
+            for (k, v) in &rows {
+                let got = t
+                    .get(3, k, &cache)
+                    .unwrap()
+                    .map(|(b, r)| r.map(|r| b[r].to_vec()));
+                assert_eq!(
+                    got.as_ref(),
+                    Some(v),
+                    "key {:?}",
+                    String::from_utf8_lossy(k)
+                );
+                let mut absent = k.clone();
+                absent.push(0);
+                if rows
+                    .binary_search_by(|(other, _)| other.cmp(&absent))
+                    .is_err()
+                {
+                    assert!(t.get(3, &absent, &cache).unwrap().is_none());
+                }
+            }
+            assert!(t.get(3, b"", &cache).unwrap().is_none(), "before every key");
+            assert!(
+                t.get(3, b"zzz", &cache).unwrap().is_none(),
+                "past every key"
+            );
+
+            let row = |c: &TableCursor| {
+                c.current()
+                    .map(|(k, v)| (k.to_vec(), v.map(<[u8]>::to_vec)))
+            };
+
+            // forward
+            let mut c = t.cursor(3, Some(&cache));
+            c.start().unwrap();
+            let mut forward = Vec::new();
+            while let Some(r) = row(&c) {
+                forward.push(r);
+                c.advance().unwrap();
+            }
+            assert_eq!(forward, rows);
+
+            // backward
+            let mut c = t.cursor(3, Some(&cache));
+            c.start_back().unwrap();
+            let mut backward = Vec::new();
+            while let Some(r) = row(&c) {
+                backward.push(r);
+                c.retreat().unwrap();
+            }
+            backward.reverse();
+            assert_eq!(backward, rows);
+
+            // seeks, from the start and from wherever the last one left
+            // the cursor, to keys present and absent
+            let mut walking = t.cursor(3, Some(&cache));
+            for (i, (k, _)) in rows.iter().enumerate().step_by(7) {
+                let mut probe = k.clone();
+                let want = if i % 2 == 0 {
+                    i
+                } else {
+                    probe.push(0);
+                    rows.partition_point(|(other, _)| other < &probe)
+                };
+                let mut fresh = t.cursor(3, Some(&cache));
+                fresh.seek(&probe).unwrap();
+                walking.seek(&probe).unwrap();
+                assert_eq!(row(&fresh), rows.get(want).cloned(), "fresh seek {i}");
+                assert_eq!(row(&walking), rows.get(want).cloned(), "walking seek {i}");
+
+                let mut back = t.cursor(3, Some(&cache));
+                back.seek_back(&probe).unwrap();
+                let want_back = rows.partition_point(|(other, _)| other <= &probe);
+                assert_eq!(
+                    row(&back),
+                    want_back.checked_sub(1).map(|i| rows[i].clone()),
+                    "seek back {i}"
+                );
+            }
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn shared_prefixes_and_short_headers_make_a_smaller_table() {
+        let path = tmp("smaller");
+        // forty groups of two hundred members, each with a count: the
+        // shape of a group view's state
+        let mut rows = Vec::new();
+        for group in 0..40u32 {
+            for member in 0..200u32 {
+                let key = format!("group-{group:04}/{member:03}").into_bytes();
+                rows.push((key, Some(1u64.to_be_bytes().to_vec())));
+            }
+        }
+        let mut b = TableBuilder::create(&path, DEFAULT_BLOCK_SIZE).unwrap();
+        b.begin_keyspace(3).unwrap();
+        for (k, v) in &rows {
+            b.push(k, v.as_deref()).unwrap();
+        }
+        b.finish(1).unwrap();
+        let t = Table::open(&path, 1).unwrap();
+        // what the entries cost with whole keys and two `u32` lengths
+        let plain: usize = rows
+            .iter()
+            .map(|(k, v)| 8 + k.len() + 1 + v.as_ref().map_or(0, Vec::len))
+            .sum();
+        assert!(
+            (t.size() as usize) < plain / 2,
+            "{} bytes on disk against {plain} unshared",
+            t.size()
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_block_is_an_error_not_a_panic() {
+        // too short for a restart count, and a count the block cannot hold
+        assert!(block_layout(&[1, 2]).is_err());
+        assert!(block_layout(&[0, 0, 0, 232, 3, 0, 0]).is_err());
+
+        // one entry, key "ab", value "c", and its restart
+        let mut block = vec![0, 2, 2, b'a', b'b', b'c'];
+        block.extend(0u32.to_le_bytes());
+        block.extend(1u32.to_le_bytes());
+        let (end, restarts) = block_layout(&block).unwrap();
+        assert_eq!((end, restarts), (6, 1));
+        assert_eq!(restart_before(&block, end, restarts, b"ab"), Ok(Some(0)));
+        assert_eq!(restart_before(&block, end, restarts, b"aa"), Ok(None));
+
+        // a key or value running past the entries, a varint that never
+        // ends, a restart that shares bytes with nothing, and a restart
+        // pointing outside the entries
+        for (at, byte) in [(1, 9), (2, 40), (0, 0x80), (0, 1), (6, 77)] {
+            let mut bad = block.clone();
+            bad[at] = byte;
+            let walked = entry_at(&bad, end, 0).map(|e| e.map(|e| e.next));
+            let found = restart_before(&bad, end, restarts, b"ab");
+            assert!(
+                walked.is_err() || found.is_err(),
+                "byte {at} set to {byte}: {walked:?} {found:?}"
+            );
+        }
     }
 }

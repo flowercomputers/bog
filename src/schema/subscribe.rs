@@ -53,18 +53,18 @@ impl<V: Layout> Layout for Change<V> {
 
 /// A one-byte tag, then the value, or the old and the new.
 impl<V: Codec> Codec for Change<V> {
-    fn encode(&self, out: &mut impl bytes::BufMut) {
+    fn encode(&self, out: &mut Vec<u8>) {
         match self {
             Change::Insert(v) => {
-                out.put_u8(0);
+                out.push(0);
                 v.encode(out);
             }
             Change::Delete(v) => {
-                out.put_u8(1);
+                out.push(1);
                 v.encode(out);
             }
             Change::Replace(old, new) => {
-                out.put_u8(2);
+                out.push(2);
                 old.encode(out);
                 new.encode(out);
             }

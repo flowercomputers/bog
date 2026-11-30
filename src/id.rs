@@ -20,7 +20,7 @@ use std::{
     marker::PhantomData,
 };
 
-use crate::store::codec::{self, BufMut, Codec, Layout, LayoutHash, OrderedCodec, ResidentSize};
+use crate::store::codec::{self, Codec, Layout, LayoutHash, OrderedCodec, ResidentSize};
 
 const SEQ_BITS: u32 = 24;
 const SEQ_MASK: u64 = (1 << SEQ_BITS) - 1;
@@ -120,7 +120,7 @@ impl<T> Layout for Id<T> {
     }
 }
 impl<T> Codec for Id<T> {
-    fn encode(&self, out: &mut impl BufMut) {
+    fn encode(&self, out: &mut Vec<u8>) {
         self.raw.encode(out)
     }
     fn decode(b: &mut &[u8]) -> codec::Result<Self> {
@@ -131,7 +131,7 @@ impl<T> Codec for Id<T> {
     }
 }
 impl<T> OrderedCodec for Id<T> {
-    fn encode_ordered(&self, out: &mut impl BufMut) {
+    fn encode_ordered(&self, out: &mut Vec<u8>) {
         self.raw.encode_ordered(out)
     }
     fn decode_ordered(b: &mut &[u8]) -> codec::Result<Self> {

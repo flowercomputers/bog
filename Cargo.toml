@@ -10,7 +10,6 @@ derive = ["dep:bog-derive"]
 [dependencies]
 arc-swap = "1"
 bog-derive = { path = "derive", optional = true }
-bytes = "1"
 crc32fast = "1"
 papaya = "0"
 rapidhash = "4"

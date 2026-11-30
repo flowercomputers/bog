@@ -226,7 +226,7 @@ fn torn_tail_is_sealed_and_later_commits_survive() {
 /// Two key types that encode alike under different names, and one that
 /// keeps a name while its encoding changes.
 mod layouts {
-    use crate::store::codec::{BufMut, Codec, Layout, LayoutHash, OrderedCodec, ResidentSize};
+    use crate::store::codec::{Codec, Layout, LayoutHash, OrderedCodec, ResidentSize};
 
     macro_rules! byte_key {
         ($name:ident, $tag:literal) => {
@@ -243,7 +243,7 @@ mod layouts {
                 }
             }
             impl Codec for $name {
-                fn encode(&self, out: &mut impl BufMut) {
+                fn encode(&self, out: &mut Vec<u8>) {
                     self.0.encode(out)
                 }
                 fn decode(b: &mut &[u8]) -> crate::store::codec::Result<Self> {
@@ -254,7 +254,7 @@ mod layouts {
                 }
             }
             impl OrderedCodec for $name {
-                fn encode_ordered(&self, out: &mut impl BufMut) {
+                fn encode_ordered(&self, out: &mut Vec<u8>) {
                     self.0.encode_ordered(out)
                 }
                 fn decode_ordered(b: &mut &[u8]) -> crate::store::codec::Result<Self> {
@@ -475,7 +475,7 @@ fn checkpoint_rows(path: &Path) -> Vec<(u8, Option<i64>)> {
     while let Some((k, v)) = c.current() {
         rows.push((
             crate::store::codec::decode_all_ordered::<u8>(k).unwrap(),
-            decode_all::<Option<i64>>(v).unwrap(),
+            v.map(|v| decode_all::<i64>(v).unwrap()),
         ));
         c.advance().unwrap();
     }
@@ -1688,7 +1688,7 @@ fn tallies_sum_at_every_level() {
         while let Some((k, v)) = c.current() {
             rows.push((
                 crate::store::codec::decode_all_ordered::<u8>(k).unwrap(),
-                decode_all::<Option<i64>>(v).unwrap(),
+                v.map(|v| decode_all::<i64>(v).unwrap()),
             ));
             c.advance().unwrap();
         }
