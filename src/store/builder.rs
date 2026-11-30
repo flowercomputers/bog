@@ -5,7 +5,7 @@ use super::*;
 pub struct StoreBuilder {
     pub(super) durability_policy: DurabilityPolicy,
     pub(super) dir: Option<PathBuf>,
-    pub(super) keyspaces: HashMap<u64, KeyspaceDecl>,
+    pub(super) keyspaces: Map<u64, KeyspaceDecl>,
     pub(super) opts: StoreOptions,
     pub(super) graph: u64,
     pub(super) adopt_layouts: bool,
@@ -19,7 +19,7 @@ impl StoreBuilder {
         StoreBuilder {
             durability_policy,
             dir: None,
-            keyspaces: HashMap::new(),
+            keyspaces: Map::default(),
             opts: StoreOptions::default(),
             graph: 0,
             adopt_layouts: false,

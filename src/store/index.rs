@@ -23,12 +23,12 @@
 
 use std::{
     any::{Any, TypeId},
-    collections::HashMap,
     marker::PhantomData,
     ops::RangeBounds,
     sync::{Arc, Mutex, OnceLock, PoisonError},
 };
 
+use crate::hash::Map;
 use crate::{
     error::{Error, Result},
     store::Resident,
@@ -198,10 +198,10 @@ impl LayerIndexes {
 /// The indexes of a table's runs, by keyspace and index name, built,
 /// decoded or rebuilt as they are first wanted.
 #[derive(Default)]
-pub(crate) struct TableIndexes(Mutex<HashMap<(u64, &'static str), Aux>>);
+pub(crate) struct TableIndexes(Mutex<Map<(u64, &'static str), Aux>>);
 
 impl TableIndexes {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(u64, &'static str), Aux>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Map<(u64, &'static str), Aux>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

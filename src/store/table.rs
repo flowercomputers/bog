@@ -25,9 +25,9 @@
 //! verified whenever they are read from disk.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     fs::{File, OpenOptions},
-    hash::{BuildHasher, Hasher},
+    hash::BuildHasher,
     io::{BufWriter, Write},
     ops::Range,
     os::unix::fs::FileExt,
@@ -38,6 +38,7 @@ use std::{
     },
 };
 
+use crate::hash::{Fixed, Map};
 use crate::{
     error::{Error, IoContext, Result},
     store::{index::TableIndexes, options::ReadStats},
@@ -210,9 +211,9 @@ pub(crate) struct Table {
     /// Bytes on disk.
     size: u64,
     epoch: u64,
-    index: HashMap<u64, Vec<BlockHandle>>,
+    index: Map<u64, Vec<BlockHandle>>,
     /// Run index frames: (keyspace, name) to offset and length with crc.
-    frames: HashMap<(u64, String), (u64, u32)>,
+    frames: Map<(u64, String), (u64, u32)>,
     /// Run indexes loaded so far.
     indexes: TableIndexes,
 }
@@ -299,7 +300,7 @@ impl Table {
         }
         let truncated = || corrupt(index_at, "index truncated");
         let mut r = Reader { b: &raw, at: 0 };
-        let mut index = HashMap::new();
+        let mut index = Map::default();
         for _ in 0..r.u32().ok_or_else(truncated)? {
             let ks = r.u64().ok_or_else(truncated)?;
             let n = r.u32().ok_or_else(truncated)?;
@@ -327,7 +328,7 @@ impl Table {
             }
             index.insert(ks, blocks);
         }
-        let mut frames = HashMap::new();
+        let mut frames = Map::default();
         if r.at != raw.len() {
             for _ in 0..r.u32().ok_or_else(truncated)? {
                 let ks = r.u64().ok_or_else(truncated)?;
@@ -697,7 +698,7 @@ impl<'a> TableCursor<'a> {
 /// looking at it, which may be a little after it stops being counted.
 pub(crate) struct BlockCache {
     /// (table number, block offset) -> block
-    blocks: papaya::HashMap<(u64, u64), Cached, BlockHash>,
+    blocks: papaya::HashMap<(u64, u64), Cached, Fixed>,
     shards: Box<[Shard]>,
     /// What each shard may hold, in bytes.
     shard_capacity: usize,
@@ -753,46 +754,13 @@ fn counter_set() -> usize {
     SET.with(|s| *s)
 }
 
-/// Hashes a block's key, two integers, with a multiply each: the keys
-/// are the store's own, so there is no flooding to defend against.
-#[derive(Clone, Copy, Default)]
-struct BlockHash;
-
-struct BlockHasher(u64);
-
-impl BuildHasher for BlockHash {
-    type Hasher = BlockHasher;
-    fn build_hasher(&self) -> BlockHasher {
-        BlockHasher(0)
-    }
-}
-
-impl Hasher for BlockHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        for b in bytes {
-            self.write_u64(*b as u64);
-        }
-    }
-
-    fn write_u64(&mut self, n: u64) {
-        self.0 = (self.0.rotate_left(29) ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    }
-
-    fn finish(&self) -> u64 {
-        // offsets share their low bits and table numbers are small:
-        // fold the high bits, which the multiplies mixed, into the low
-        let h = self.0;
-        (h ^ (h >> 32)).wrapping_mul(0xD6E8_FEB8_6659_FD93)
-    }
-}
-
 impl BlockCache {
     pub fn new(capacity: usize) -> Self {
         let shards = (capacity / MIN_SHARD_BYTES).clamp(1, MAX_SHARDS);
         // a power of two, so a shard is picked by the hash's top bits
         let shards = 1 << shards.ilog2();
         BlockCache {
-            blocks: papaya::HashMap::with_hasher(BlockHash),
+            blocks: papaya::HashMap::with_hasher(Fixed),
             shards: (0..shards).map(|_| Shard::default()).collect(),
             shard_capacity: capacity / shards,
             counters: (0..COUNTER_SETS).map(|_| Counters::default()).collect(),
@@ -804,7 +772,7 @@ impl BlockCache {
         // the shift is at least 58, since there are at most 64 shards
         let i = match bits {
             0 => 0,
-            _ => BlockHash.hash_one(key) >> (64 - bits),
+            _ => Fixed.hash_one(key) >> (64 - bits),
         };
         // a shard is consistent between statements; a panic elsewhere
         // while holding its lock leaves nothing half-done

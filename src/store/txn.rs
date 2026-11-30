@@ -2,7 +2,6 @@ use std::{
     any::Any,
     borrow::Cow,
     cell::{Cell, RefCell},
-    collections::HashMap,
     fmt,
     marker::PhantomData,
     ops::RangeBounds,
@@ -12,6 +11,7 @@ use std::{
     },
 };
 
+use crate::hash::Map;
 use crate::{
     dataflow::Register,
     error::{Error, Result},
@@ -196,7 +196,7 @@ pub trait ErasedUnderlay: Any {
 pub struct WriteTx<'tx> {
     /// The epoch this tx will commit as: one past the snapshot's.
     epoch: u64,
-    overlay: HashMap<u64, Box<dyn ErasedUnderlay>>,
+    overlay: Map<u64, Box<dyn ErasedUnderlay>>,
     state: TxState,
     snapshot: Snapshot<'tx>,
     writer: WriterGuard<'tx>,
@@ -322,7 +322,7 @@ impl<'tx> WriteTx<'tx> {
     ) -> Self {
         WriteTx {
             epoch: snapshot.epoch() + 1,
-            overlay: HashMap::new(),
+            overlay: Map::default(),
             state: TxState {
                 used: Cell::new(0),
                 limit: memory_limit,
@@ -468,7 +468,7 @@ impl<'tx> WriteTx<'tx> {
         self,
     ) -> (
         u64,
-        Result<HashMap<u64, Box<dyn ErasedUnderlay>>>,
+        Result<Map<u64, Box<dyn ErasedUnderlay>>>,
         Snapshot<'tx>,
         WriterGuard<'tx>,
     ) {

@@ -29,8 +29,9 @@
 //! names, so changing it changes the graph fingerprint and the index is
 //! rebuilt rather than left stale.
 
-use std::{cell::OnceCell, collections::HashMap, marker::PhantomData, ops::Deref, sync::Arc};
+use std::{cell::OnceCell, marker::PhantomData, ops::Deref, sync::Arc};
 
+use crate::hash::SeededMap;
 use crate::{
     dataflow::state::{Declare, Edge},
     dataflow::{Bag, Delta, Nary},
@@ -87,7 +88,7 @@ impl<D> Copy for SearchHandle<D> {}
 struct Index<D, T> {
     h: SearchHandle<D>,
     /// Scratch, reused across runs.
-    tf: HashMap<String, Delta>,
+    tf: SeededMap<String, Delta>,
     postings: Vec<(Posting<D>, Delta)>,
     terms: Vec<(String, Delta)>,
     lengths: Vec<(D, Delta)>,
@@ -166,7 +167,7 @@ impl<D: Data, T: Tokenizer> Nary for Index<D, T> {
 
     fn scratch(&mut self, release: bool) -> usize {
         if release {
-            self.tf = HashMap::new();
+            self.tf = SeededMap::default();
         }
         self.tf.capacity() * size_of::<(String, Delta)>()
             + crate::dataflow::vec_scratch(&mut self.postings, release)
@@ -208,7 +209,7 @@ impl<D: Data, T: Tokenizer> SearchSlot<D, T> {
             &inputs,
             Index::<D, T> {
                 h,
-                tf: HashMap::new(),
+                tf: SeededMap::default(),
                 postings: Vec::new(),
                 terms: Vec::new(),
                 lengths: Vec::new(),

@@ -22,14 +22,9 @@ impl Tokenizer for Simple {
     }
 }
 
-/// A term's interned id: FNV-1a over its bytes. Stateless, so a rebuild
-/// reproduces it, and 64 bits wide, so collisions are not a practical
-/// concern for any vocabulary.
+/// A term's interned id: the crate's stable hash (rapidhash v3) of its
+/// bytes. Stateless, so a rebuild reproduces it, and 64 bits wide, so
+/// collisions are not a practical concern for any vocabulary.
 pub fn intern(term: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in term.bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
+    crate::hash::stable(term.as_bytes())
 }

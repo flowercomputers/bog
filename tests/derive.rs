@@ -316,9 +316,9 @@ fn a_recursive_type_has_a_layout() {
 #[test]
 fn a_layout_is_fixed_across_builds() {
     // recorded on disk: a change here strands every existing store
-    assert_eq!(LayoutHash::of::<u64>(), 0x90b5_6c24_3331_93d4);
-    assert_eq!(LayoutHash::of::<Order>(), 0x9b17_b838_ed55_e96f);
-    assert_eq!(LayoutHash::of::<Event>(), 0x6c69_8769_ae33_d670);
+    assert_eq!(LayoutHash::of::<u64>(), 0x214e_64e1_c906_4485);
+    assert_eq!(LayoutHash::of::<Order>(), 0xb548_3c7a_8a2f_b5ea);
+    assert_eq!(LayoutHash::of::<Event>(), 0x6f25_888e_409b_87c8);
 }
 
 /// A schema's sources are held to their layouts across opens.

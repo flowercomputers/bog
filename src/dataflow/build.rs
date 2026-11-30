@@ -1,14 +1,10 @@
 //! [`Build`]: the context a schema is declared in. It holds the graph
 //! under construction and names every keyspace by its field path.
 
-use std::{
-    cell::RefCell,
-    collections::{HashMap, HashSet},
-    rc::Rc,
-    sync::Arc,
-};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use super::{Fingerprint, OpDag, state::Declare as DeclareKeyspace};
+use crate::hash::{Map, Set};
 use crate::{database::Db as RawDb, store::merge::Merge, store::txn::KeyspaceId};
 
 /// What one schema tree builds: the graph, the keyspace names, the
@@ -17,9 +13,9 @@ use crate::{database::Db as RawDb, store::merge::Merge, store::txn::KeyspaceId};
 pub struct Build {
     pub(crate) graph: OpDag,
     /// Every keyspace by id, for collision checks.
-    names: HashMap<u64, String>,
+    names: Map<u64, String>,
     /// Every operator name handed out.
-    taken: HashSet<String>,
+    taken: Set<String>,
     /// Base keyspaces outside the graph: the indexes of alternate keys.
     pub(crate) bases: Vec<DeclareKeyspace>,
     /// Every view slot, with whether it has been defined.
@@ -36,8 +32,8 @@ impl Build {
     pub(crate) fn new() -> Shared {
         Rc::new(RefCell::new(Build {
             graph: OpDag::new(),
-            names: HashMap::new(),
-            taken: HashSet::new(),
+            names: Map::default(),
+            taken: Set::default(),
             bases: Vec::new(),
             slots: Vec::new(),
             after_open: Vec::new(),

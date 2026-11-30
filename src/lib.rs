@@ -95,6 +95,8 @@ pub mod tick;
 
 mod database;
 
+mod hash;
+
 pub mod error;
 pub use error::{Error, Result};
 

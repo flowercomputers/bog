@@ -1,7 +1,7 @@
 use std::{
     any::{Any, type_name},
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map},
+    collections::{BTreeMap, BTreeSet, btree_map},
     fs::{self, File, OpenOptions, TryLockError},
     io::Write,
     marker::PhantomData,
@@ -51,6 +51,8 @@ pub(crate) mod table;
 pub mod txn;
 
 use arc_swap::ArcSwap;
+
+use crate::hash::{Map, Set, map_with_capacity};
 
 use crate::{
     dataflow::graph::{DEFAULT_GRAPH_RETAIN, Fingerprint},
@@ -113,7 +115,7 @@ pub struct Shared {
     /// Live snapshot count per epoch; the minimum bounds which layers
     /// could be folded together.
     active_snapshots: Mutex<BTreeMap<u64, usize>>,
-    keyspaces: HashMap<u64, KeyspaceDecl>,
+    keyspaces: Map<u64, KeyspaceDecl>,
     /// Checkpoint blocks, shared by every table and snapshot.
     cache: BlockCache,
     opts: StoreOptions,
@@ -124,7 +126,7 @@ pub struct Shared {
     /// published until its deltas are sent, and while a subscriber takes
     /// its snapshot, so each sees exactly the commits after its snapshot.
     /// Taken after the writer lock, never before.
-    subscribers: Mutex<HashMap<u64, Box<dyn Publish>>>,
+    subscribers: Mutex<Map<u64, Box<dyn Publish>>>,
     /// Estimated bytes of changes sent to subscriptions and not yet
     /// received.
     subscription_bytes: Arc<AtomicUsize>,
@@ -171,13 +173,13 @@ impl Store {
         replayed: Replayed,
         tables: Vec<Arc<Table>>,
         writer: StoreWriter,
-        keyspaces: HashMap<u64, KeyspaceDecl>,
+        keyspaces: Map<u64, KeyspaceDecl>,
         opts: StoreOptions,
         wal_bytes: u64,
         lock: Option<File>,
     ) -> Self {
         let Replayed { epoch, wal, .. } = replayed;
-        let wal: HashMap<u64, LayerTree> = wal
+        let wal: Map<u64, LayerTree> = wal
             .into_iter()
             .map(|(ks, tree)| {
                 let decl = &keyspaces[&ks];
@@ -220,7 +222,7 @@ impl Store {
             cache: BlockCache::new(opts.cache_size),
             opts,
             wal_bytes: AtomicU64::new(wal_bytes),
-            subscribers: Mutex::new(HashMap::new()),
+            subscribers: Mutex::new(Map::default()),
             subscription_bytes: Arc::default(),
             tx_bytes: Arc::default(),
             wal_buffer_bytes: AtomicUsize::new(0),
@@ -443,7 +445,7 @@ impl Store {
 
     fn subscribe_locked<K, M>(
         &self,
-        subscribers: &mut HashMap<u64, Box<dyn Publish>>,
+        subscribers: &mut Map<u64, Box<dyn Publish>>,
         keyspace: KeyspaceId<K, M>,
         after: u64,
     ) -> Subscription<K, M>

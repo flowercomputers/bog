@@ -44,7 +44,7 @@ impl Store {
             .collect();
 
         // payload: repeated `keyspace u64 | len u64 | (ordered key, Option<value>)*`
-        let mut trees = HashMap::with_capacity(sections.len());
+        let mut trees = map_with_capacity(sections.len());
         let mut bytes = 0;
         let logged = writer.log_with(epoch, |mut wal| {
             for (ks, underlay) in sections {
@@ -206,7 +206,7 @@ impl Shared {
             .layers
             .iter()
             .filter_map(|l| {
-                let trees: HashMap<u64, LayerTree> = l
+                let trees: Map<u64, LayerTree> = l
                     .trees
                     .iter()
                     .filter(|(ks, _)| !ids.contains(ks))

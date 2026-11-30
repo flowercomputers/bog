@@ -204,7 +204,7 @@ impl Shared {
             .iter()
             .flat_map(|l| l.trees.keys().copied())
             .collect();
-        let mut trees = HashMap::with_capacity(ids.len());
+        let mut trees = map_with_capacity(ids.len());
         for ks in ids {
             let parts: Vec<&LayerTree> = layers.iter().filter_map(|l| l.trees.get(&ks)).collect();
             let decl = &self.keyspaces[&ks];

@@ -7,7 +7,7 @@ use super::*;
 /// or between dropping a file from the manifest and deleting it, leaves
 /// these behind. Files with other names are left alone.
 pub(super) fn sweep_orphans(dir: &Path, m: &Manifest) -> Result<()> {
-    let live: HashSet<String> = m.live_files().collect();
+    let live: Set<String> = m.live_files().collect();
     for entry in fs::read_dir(dir).ctx("listing", dir)? {
         let entry = entry.ctx("listing", dir)?;
         let name = entry.file_name();
@@ -30,7 +30,7 @@ pub(super) struct Replayed {
     /// The newest epoch recovered, from the WAL or else the last checkpoint.
     pub(super) epoch: u64,
     /// Everything in the WAL, folded into one tree per keyspace.
-    pub(super) wal: HashMap<u64, Box<dyn Any + Send + Sync>>,
+    pub(super) wal: Map<u64, Box<dyn Any + Send + Sync>>,
     /// Valid length of the active segment, if it ends in a torn frame.
     pub(super) torn_active: Option<u64>,
 }
@@ -51,7 +51,7 @@ pub(super) fn frame_error(path: &Path, offset: usize) -> impl Fn(FrameError) -> 
 pub(super) fn open_tables(
     dir: &Path,
     m: &Manifest,
-    decls: &HashMap<u64, KeyspaceDecl>,
+    decls: &Map<u64, KeyspaceDecl>,
     dropped: &BTreeSet<u64>,
 ) -> Result<Vec<Arc<Table>>> {
     let mut tables = Vec::with_capacity(m.checkpoints.len());
@@ -87,7 +87,7 @@ pub(super) fn open_tables(
 pub(super) fn replay(
     dir: &Path,
     m: &Manifest,
-    decls: &HashMap<u64, KeyspaceDecl>,
+    decls: &Map<u64, KeyspaceDecl>,
     dropped: &BTreeSet<u64>,
 ) -> Result<Replayed> {
     let mut out = Replayed {
@@ -141,9 +141,9 @@ pub(super) fn replay(
 /// Apply one checksummed frame: repeated `keyspace u64 | len u64 | body`.
 pub(super) fn apply_frame(
     mut payload: &[u8],
-    decls: &HashMap<u64, KeyspaceDecl>,
+    decls: &Map<u64, KeyspaceDecl>,
     skip: &dyn Fn(u64) -> bool,
-    trees: &mut HashMap<u64, Box<dyn Any + Send + Sync>>,
+    trees: &mut Map<u64, Box<dyn Any + Send + Sync>>,
 ) -> Result<(), FrameError> {
     let bad = |why: &str| FrameError::Decode(why.to_string());
     while !payload.is_empty() {

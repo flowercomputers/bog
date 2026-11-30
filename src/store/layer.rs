@@ -38,7 +38,7 @@ pub(super) struct LayerTree {
 pub(super) struct Layer {
     /// The newest epoch it holds.
     pub(super) epoch: u64,
-    pub(super) trees: HashMap<u64, LayerTree>,
+    pub(super) trees: Map<u64, LayerTree>,
     /// Estimated resident bytes of `trees`.
     pub(super) bytes: usize,
 }

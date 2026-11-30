@@ -22,40 +22,10 @@ use std::{
     },
 };
 
-/// A stable 64-bit hash (FNV-1a) for fingerprinting what derived state
-/// was computed by. Unlike `std`'s hashers, its output is fixed across
+/// A stable 64-bit hash for fingerprinting what derived state was
+/// computed by. Unlike `std`'s hashers, its output is fixed across
 /// builds and Rust releases, so it can be recorded on disk.
-#[derive(Clone, Copy, Debug)]
-pub struct Fingerprint(u64);
-
-impl Default for Fingerprint {
-    fn default() -> Self {
-        Fingerprint(0xcbf2_9ce4_8422_2325)
-    }
-}
-
-impl Fingerprint {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    pub fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 ^= b as u64;
-            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-    pub fn write_u64(&mut self, n: u64) {
-        self.write(&n.to_le_bytes());
-    }
-    /// Length-prefixed, so consecutive strings cannot run together.
-    pub fn write_str(&mut self, s: &str) {
-        self.write_u64(s.len() as u64);
-        self.write(s.as_bytes());
-    }
-    pub fn finish(&self) -> u64 {
-        self.0
-    }
-}
+pub use crate::hash::Stable as Fingerprint;
 
 type OpDagNodeId = usize;
 

@@ -13,11 +13,9 @@
 //! [`subscribe`](Db::subscribe) follows any keyspace's committed changes,
 //! base or derived.
 
-use std::{
-    collections::HashMap,
-    sync::{Mutex, MutexGuard, PoisonError},
-};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use crate::hash::Map;
 use crate::{
     dataflow::Buffer,
     dataflow::graph::{NodeRef, OpDag},
@@ -211,7 +209,7 @@ impl Db {
             tx: self.store.begin()?,
             graph,
             retention,
-            minted: HashMap::new(),
+            minted: Map::default(),
             saved: Vec::new(),
         })
     }
@@ -346,9 +344,9 @@ pub struct DbTx<'t> {
     graph: MutexGuard<'t, OpDag>,
     retention: MutexGuard<'t, Vec<Box<dyn Retention>>>,
     /// Ids minted so far, by the keyspace they were minted for.
-    minted: HashMap<u64, u32>,
+    minted: Map<u64, u32>,
     /// `minted` as of each open savepoint, innermost last.
-    saved: Vec<HashMap<u64, u32>>,
+    saved: Vec<Map<u64, u32>>,
 }
 
 impl<'t> DbTx<'t> {
