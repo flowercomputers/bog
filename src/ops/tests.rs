@@ -569,7 +569,7 @@ fn operators_read_tables_views_and_shared_arrangements() {
     let (mut l, mut r) = (Table::new(), Table::new());
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     // the graph changes in sessions 2 and 4, so derived state is rebuilt
-    // from the tables, two rows a transaction
+    // from the tables, at most two rows at a time
     for (session, version) in [0, 0, 1, 1, 2].into_iter().enumerate() {
         let rebuilds = session > 0 && version != [0, 0, 1, 1, 2][session - 1];
         if rebuilds {

@@ -31,8 +31,67 @@ use crate::{
     store::{Snapshot, Store, StoreBuilder},
 };
 
-/// Rows a rebuild reads from a table per transaction, by default.
+/// The most rows a rebuild gives the graph at once, by default. How many
+/// it gives, and how many such steps share a transaction, follow from
+/// what the rows turn into; see [`RebuildPace`].
 pub const REBUILD_CHUNK: usize = 4096;
+
+/// Sizes a rebuild's transactions by the bytes they write, not the rows
+/// they read: one row may become any number of derived entries, so a
+/// fixed count of rows fits one schema's transaction limit and not
+/// another's.
+///
+/// A transaction takes steps of rows until its writes reach a quarter
+/// of the limit, then commits. A step starts small and doubles while
+/// the last one wrote little, and halves when it wrote a lot, so that a
+/// step twice the size of the last still leaves the transaction well
+/// inside its limit. Each table starts small again: what one table's
+/// rows turn into says nothing of the next's.
+struct RebuildPace {
+    /// The table the steps so far were of.
+    table: usize,
+    /// Rows in the next step.
+    step: usize,
+    /// The most a step may be.
+    most: usize,
+    /// Bytes at which a transaction commits.
+    target: usize,
+}
+
+impl RebuildPace {
+    /// Rows in the first step: few, since nothing is known yet of what
+    /// a row turns into.
+    const FIRST: usize = 16;
+
+    fn new(most: usize, tx_memory_limit: usize) -> Self {
+        RebuildPace {
+            table: 0,
+            step: most.clamp(1, Self::FIRST),
+            most: most.max(1),
+            target: tx_memory_limit / 4,
+        }
+    }
+
+    /// Rows in the next step, which is of `table`.
+    fn step(&mut self, table: usize) -> usize {
+        if table != self.table {
+            self.table = table;
+            self.step = self.most.min(Self::FIRST);
+        }
+        self.step
+    }
+
+    /// Note that a step grew the transaction by `grew` bytes, to `used`.
+    /// Returns whether the transaction should commit now.
+    fn stepped(&mut self, grew: usize, used: usize) -> bool {
+        if grew > self.target / 4 {
+            self.step = (self.step / 2).max(1);
+        } else if grew < self.target / 16 {
+            self.step = (self.step * 2).min(self.most);
+        }
+        used >= self.target
+    }
+}
 
 /// Replays rows of unstored sources during a rebuild: gives one chunk to
 /// the graph, runs it, and returns whether there is more.
@@ -81,7 +140,9 @@ impl Db {
         let fp = graph.fingerprint();
         let builder = graph.declare(builder).graph(fp);
         // unless the graph was given its own limit
-        graph.retain_default(builder.resolved_options().graph_retain);
+        let opts = builder.resolved_options();
+        graph.retain_default(opts.graph_retain);
+        let mut pace = RebuildPace::new(chunk, opts.tx_memory_limit);
         let mut started = false;
         let mut next_table = 0;
         let mut tables_done = false;
@@ -94,11 +155,20 @@ impl Db {
                 graph.rebuild_begin();
             }
             if !tables_done {
-                if graph.rebuild_step(tx, chunk, &mut next_table)? {
-                    return Ok(true);
+                loop {
+                    let before = tx.memory_used();
+                    let step = pace.step(next_table);
+                    let more = graph.rebuild_step(tx, step, &mut next_table)?;
+                    let used = tx.memory_used();
+                    let full = pace.stepped(used.saturating_sub(before), used);
+                    if !more {
+                        tables_done = true;
+                        return Ok(replay.is_some());
+                    }
+                    if full {
+                        return Ok(true);
+                    }
                 }
-                tables_done = true;
-                return Ok(replay.is_some());
             }
             let replay = replay.as_mut().expect("replay given when tables are done");
             let more = replay(tx, &mut graph)?;
