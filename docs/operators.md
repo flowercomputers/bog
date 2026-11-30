@@ -120,6 +120,7 @@ On a `Keyed<K, V>`, over the whole register: `count()`, `sum()`,
 | method | on | against | gives | |
 |---|---|---|---|---|
 | `with(&other, f)` | either | a `Keyed` on the same key | same kind | inner join with the key's one value |
+| `left_with(&other, f)` | `Keyed` | a `Keyed` on the same key | `Keyed<K, O>` | left join: `f` sees `Option<&B>` |
 | `lookup(&other, fk, f)` | `Keyed` | a `Keyed` on the key `fk` gives | `Keyed<K, O>` | left or inner join along a foreign key, keeping the key |
 | `join(&other, f)` | `Grouped` | a `Grouped` on the same key | `Grouped<K, O>` | every pair under each key |
 | `matching(&other)` | either | either | same kind | rows whose key the other side has |
@@ -131,6 +132,15 @@ that is not already kept by key is arranged first. Joining two tables
 on their own keys therefore stores nothing. Joining on a foreign key
 arranges the side that had to be regrouped. `lookup` joins on a foreign key
 without regrouping: it keeps an index of the references, not the rows.
+
+`with` and `left_with` store nothing at all, not even an index: a
+change on either side touches only its own key, and the joined rows are
+read from both sides when needed. A consumer on the same key (`min`,
+`max`, `sum`, `aggregate`, another `with` or `join`, `matching`, or a
+`lookup` off a `Keyed` one) reads them in place; only a view keeps a
+copy. Their `f` must be pure, since it runs again on every read. To
+join two registers on their shared key, use `with` or `left_with`, never
+a `lookup` with `|k, _| *k`: that pays for a `(k, k)` index.
 
 A change on either side re-emits the rows it pairs with. A value that
 many rows join to is rewritten into all of them when it changes; see
@@ -292,7 +302,8 @@ naming it changes downstream, one change each.
 
 Rows that point the other way, many per key of the other side, are a
 `with` after regrouping: `b.orders.key_by(..).with(&b.albums, ..)`
-gives a `Grouped` by album.
+gives a `Grouped` by album. A read of one album's group maps all of its
+orders through `f` and sorts them.
 
 ## Top k
 

@@ -6,10 +6,13 @@
 //! - [`linear`]: per-row operators over keyed rows, fused like the rest.
 //! - [`Arrange`]: rows grouped by key, as a state other operators read;
 //!   [`CountRows`]: just which rows are present.
-//! - [`join`]: the inner join, reactive on both sides.
+//! - [`join`]: the inner join, reactive on both sides, and
+//!   [`Joined`], the state of a same-key join against a
+//!   register, computed on demand.
 //! - [`semijoin`]: rows whose key the other side does (or does not) have.
 //! - [`lookup`]: a foreign-key join that keeps the left key, storing only
-//!   an index of the references.
+//!   an index of the references, and [`SameKey`], the
+//!   same on the key itself, storing nothing.
 //! - [`aggregate`]: per-key reductions in data position (min, max, top-k,
 //!   aggregate, and any other). Totals and counts are [`Sum`].
 //! - [`foreign_key`]: references to keys the other side lacks, and
@@ -47,9 +50,9 @@ pub use concat::Minus;
 pub use distinct::{Distinct, DistinctCounts, DistinctRows, Distinctly};
 pub use foreign_key::ForeignKey;
 pub use index_by::IndexBy;
-pub use join::Join;
+pub use join::{Join, Joined};
 pub use linear::{Explode, Filter, FilterMap, FlatMap, Flatten, Map, Negate};
-pub use lookup::{Looked, Lookup};
+pub use lookup::{Looked, Lookup, SameKey};
 pub use materialize::Materialize;
 pub use semijoin::Semijoin;
 pub use sum::Sum;

@@ -1,6 +1,6 @@
 //! `lookup`, the foreign-key join that keeps the left key: left and inner
 //! joins, a nullable reference, a chain of lookups, a sum over one, and a
-//! same-key lookup, against a naive recomputation after every
+//! same-key left join, against a naive recomputation after every
 //! transaction, inside transactions, and across reopens.
 
 use std::{collections::BTreeMap, path::PathBuf};
@@ -46,7 +46,7 @@ struct Shop {
     /// Region (`""` for none) -> revenue of orders with a known album.
     #[view]
     revenue: MapView<String, i64>,
-    /// Every album and its stock, if counted: a lookup on the same key.
+    /// Every album and its stock, if counted: a same-key left join.
     #[view]
     catalog: MapView<u32, (String, Option<i64>)>,
 }
@@ -87,11 +87,11 @@ impl Declare for Shop {
                 .sum(),
         );
 
-        b.catalog.define(&b.albums.lookup(
-            &b.stock,
-            |id, _| *id,
-            |_, a, n| Some((a.title.clone(), n.copied())),
-        ));
+        // on the key itself: no index
+        b.catalog.define(
+            &b.albums
+                .left_with(&b.stock, |_, a, n| (a.title.clone(), n.copied())),
+        );
     }
 }
 

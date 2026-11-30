@@ -343,6 +343,12 @@ impl Trust {
         }
     }
 }
+/// An encoding whose bytes sort as the type does: for any `a` and `b`,
+/// comparing `encode_ordered` outputs bytewise gives `a.cmp(&b)`. Every
+/// implementation must keep to this: stored keys are ordered by their
+/// bytes, and states computed in memory (a
+/// [`with`](crate::stream::Rows::with)'s groups) are ordered by `Ord`,
+/// and the two must read the same.
 pub trait OrderedCodec: Ord + Sized + ResidentSize + Layout {
     fn encode_ordered(&self, out: &mut Vec<u8>);
     fn decode_ordered(b: &mut &[u8]) -> Result<Self>;

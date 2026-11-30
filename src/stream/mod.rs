@@ -20,8 +20,9 @@
 //! stream rooted there.
 //!
 //! An operator that reads its inputs' whole state (a join, a reduction)
-//! reads what already exists where it can: a table, or the output of an
-//! operator that keeps a register or an arrangement. A chain with no
+//! reads what already exists where it can: a table, the output of an
+//! operator that keeps a register or an arrangement, or one computed on
+//! demand from those (a `lookup`, a same-key `with`). A chain with no
 //! such state behind it is arranged first, which costs a keyspace of its
 //! rows.
 
@@ -335,7 +336,7 @@ pub(crate) enum OriginKind<K: Data, V: Data> {
         changes: Changes<K, V>,
         /// Reads it from a snapshot or a transaction. `None` for a
         /// register computed from several others (a
-        /// [`lookup`](Keyed::lookup)), which the graph reads but a view
+        /// [`lookup`](Keyed::lookup), a [`Keyed::with`]), which the graph reads but a view
         /// cannot adopt: a view's subscriptions need a keyspace of its
         /// own, so it materializes one.
         reader: Option<Arc<dyn KeyedReader<K, V>>>,
@@ -347,6 +348,12 @@ pub(crate) enum OriginKind<K: Data, V: Data> {
     },
     /// The counts a [`DistinctRows`] node keeps.
     Distinct { id: DistinctCounts<K, V> },
+    /// Rows computed on demand from other states, any number per key:
+    /// a same-key [`with`](Grouped::with). There is no keyspace and no
+    /// register of changes behind it, only [`KeyedOrigin::state`], so
+    /// operators read it in place but a view, which needs a keyspace to
+    /// be read and subscribed to on its own, arranges a copy.
+    Computed,
 }
 
 impl<K: Data, V: Data> Clone for KeyedOrigin<K, V> {
@@ -368,6 +375,7 @@ impl<K: Data, V: Data> Clone for KeyedOrigin<K, V> {
                     totals: *totals,
                 },
                 OriginKind::Distinct { id } => OriginKind::Distinct { id: *id },
+                OriginKind::Computed => OriginKind::Computed,
             },
         }
     }
@@ -494,6 +502,15 @@ impl<K: Data, V: Data> KeyedOrigin<K, V> {
         KeyedOrigin {
             state: DynState::new(state),
             kind: OriginKind::Distinct { id },
+        }
+    }
+
+    /// Grouped rows computed on demand from other states: see
+    /// [`OriginKind::Computed`].
+    pub(crate) fn computed_grouped(state: DynState<K, V>) -> Self {
+        KeyedOrigin {
+            state,
+            kind: OriginKind::Computed,
         }
     }
 }

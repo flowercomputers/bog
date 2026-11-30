@@ -1,7 +1,7 @@
 //! [`Lookup`]: the key-preserving foreign-key join, and [`Looked`], the
 //! state it computes from its parents instead of storing.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 use crate::{
     dataflow::state::{Declare, Edge, KeyedState, State, When},
@@ -145,16 +145,28 @@ where
 /// [`Looked`], read from both parents on demand. A run recomputes each
 /// key whose left row changed or whose right row (old or new) changed,
 /// as of the run's start and end, so a key changed on both sides at once
-/// changes once.
+/// changes once. Each right row the run needs is read once.
 pub struct Lookup<L: State, R: State, O> {
     looked: Looked<L, R, O>,
     index: ForeignKeyIndex<R::Key, L::Key>,
     /// Scratch, reused across runs: the keys to recompute, each with
-    /// whether its left row changed, and the right rows read this run.
+    /// whether its left row changed; the right keys that changed; each
+    /// dirty key's left rows and foreign keys at the run's start and
+    /// end; and the right rows those name, sorted by `(fk, at the end)`.
     dirty: Vec<(L::Key, bool)>,
     fks: Vec<R::Key>,
-    rights: BTreeMap<(R::Key, bool), Option<R::Value>>,
+    rows: Vec<Sides<L::Value, R::Key>>,
+    rights: Vec<Right<R::Key, R::Value>>,
 }
+
+/// One dirty key's left row and foreign key, at the run's start and end.
+struct Sides<A, FK> {
+    old: Option<(A, Option<FK>)>,
+    new: Option<(A, Option<FK>)>,
+}
+
+/// A right row as of the run's start (`false`) or end (`true`).
+type Right<FK, B> = ((FK, bool), Option<B>);
 
 impl<L: State, R: State, O> Lookup<L, R, O> {
     pub fn new(looked: Looked<L, R, O>, index: ForeignKeyIndex<R::Key, L::Key>) -> Self {
@@ -163,7 +175,8 @@ impl<L: State, R: State, O> Lookup<L, R, O> {
             index,
             dirty: Vec::new(),
             fks: Vec::new(),
-            rights: BTreeMap::new(),
+            rows: Vec::new(),
+            rights: Vec::new(),
         }
     }
 }
@@ -176,25 +189,6 @@ where
     R::Key: OrderedCodec + Sync,
     O: Clone + PartialEq + Send + 'static,
 {
-    /// The right row of `fk` at `when`, read once per run.
-    fn right(
-        &mut self,
-        tx: &mut WriteTx,
-        fk: Option<&R::Key>,
-        when: When,
-    ) -> Result<Option<R::Value>> {
-        let Some(fk) = fk else {
-            return Ok(None);
-        };
-        let at = (fk.clone(), when == When::New);
-        if let Some(b) = self.rights.get(&at) {
-            return Ok(b.clone());
-        }
-        let b = one(&self.looked.right, tx, fk, when)?;
-        self.rights.insert(at, b.clone());
-        Ok(b)
-    }
-
     fn run(
         &mut self,
         tx: &mut WriteTx,
@@ -204,6 +198,7 @@ where
     ) -> Result<()> {
         self.dirty.clear();
         self.fks.clear();
+        self.rows.clear();
         self.rights.clear();
         let dirty = &mut self.dirty;
         L::rows(l, &mut |k, _, _| {
@@ -231,51 +226,83 @@ where
         self.dirty.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
         self.dirty.dedup_by(|a, b| a.0 == b.0);
 
-        let dirty = std::mem::take(&mut self.dirty);
-        let res = self.recompute(tx, &dirty, out);
-        self.dirty = dirty;
-        res
+        self.read_lefts(tx)?;
+        self.read_rights(tx)?;
+        self.emit(out);
+        Ok(())
     }
 
-    fn recompute(
-        &mut self,
-        tx: &mut WriteTx,
-        dirty: &[(L::Key, bool)],
-        out: &mut Register<L::Key, Mergeless<O>>,
-    ) -> Result<()> {
-        for (k, left_changed) in dirty {
-            let new_a = one(&self.looked.left, tx, k, When::New)?;
-            let old_a = if *left_changed {
+    /// Each dirty key's left rows and foreign keys, keeping the index
+    /// up to date, and the right rows they name, to read.
+    fn read_lefts(&mut self, tx: &mut WriteTx) -> Result<()> {
+        let fk = &self.looked.fk;
+        for (k, left_changed) in &self.dirty {
+            let new = one(&self.looked.left, tx, k, When::New)?;
+            let old = if *left_changed {
                 one(&self.looked.left, tx, k, When::Old)?
             } else {
-                new_a.clone()
+                new.clone()
             };
-            let fk = &self.looked.fk;
-            let old_fk = old_a.as_ref().and_then(|a| fk(k, a));
-            let new_fk = new_a.as_ref().and_then(|a| fk(k, a));
+            let old = old.map(|a| {
+                let fk = fk(k, &a);
+                (a, fk)
+            });
+            let new = new.map(|a| {
+                let fk = fk(k, &a);
+                (a, fk)
+            });
+            let old_fk = old.as_ref().and_then(|(_, fk)| fk.as_ref());
+            let new_fk = new.as_ref().and_then(|(_, fk)| fk.as_ref());
             if *left_changed && old_fk != new_fk {
                 let mut ix = tx.keyspace(self.index);
-                if let Some(o) = &old_fk {
+                if let Some(o) = old_fk {
                     ix.absorb((o.clone(), Edge::Val(k.clone())), Change::Delete(()))?;
                 }
-                if let Some(n) = &new_fk {
+                if let Some(n) = new_fk {
                     ix.absorb((n.clone(), Edge::Val(k.clone())), Change::Insert(()))?;
                 }
             }
-            let old = match &old_a {
-                Some(a) => {
-                    let b = self.right(tx, old_fk.as_ref(), When::Old)?;
-                    (self.looked.f)(k, a, b.as_ref())
-                }
-                None => None,
-            };
-            let new = match &new_a {
-                Some(a) => {
-                    let b = self.right(tx, new_fk.as_ref(), When::New)?;
-                    (self.looked.f)(k, a, b.as_ref())
-                }
-                None => None,
-            };
+            if let Some(o) = old_fk {
+                self.rights.push(((o.clone(), false), None));
+            }
+            if let Some(n) = new_fk {
+                self.rights.push(((n.clone(), true), None));
+            }
+            self.rows.push(Sides { old, new });
+        }
+        Ok(())
+    }
+
+    /// Read each right row the dirty keys name, once.
+    fn read_rights(&mut self, tx: &mut WriteTx) -> Result<()> {
+        self.rights.sort_by(|a, b| a.0.cmp(&b.0));
+        self.rights.dedup_by(|a, b| a.0 == b.0);
+        for ((fk, new), b) in &mut self.rights {
+            let when = if *new { When::New } else { When::Old };
+            *b = one(&self.looked.right, tx, fk, when)?;
+        }
+        Ok(())
+    }
+
+    fn emit(&self, out: &mut Register<L::Key, Mergeless<O>>) {
+        let f = &self.looked.f;
+        let right = |fk: &Option<R::Key>, new: bool| -> Option<&R::Value> {
+            let fk = fk.as_ref()?;
+            let i = self
+                .rights
+                .binary_search_by(|((k, n), _)| k.cmp(fk).then(n.cmp(&new)))
+                .expect("every named right row was read");
+            self.rights[i].1.as_ref()
+        };
+        for ((k, _), sides) in self.dirty.iter().zip(&self.rows) {
+            let old = sides
+                .old
+                .as_ref()
+                .and_then(|(a, fk)| f(k, a, right(fk, false)));
+            let new = sides
+                .new
+                .as_ref()
+                .and_then(|(a, fk)| f(k, a, right(fk, true)));
             let change = match (old, new) {
                 (None, None) => continue,
                 (Some(o), Some(n)) if o == n => continue,
@@ -285,7 +312,6 @@ where
             };
             out.absorb_one(k.clone(), change);
         }
-        Ok(())
     }
 }
 
@@ -313,11 +339,89 @@ where
     }
 
     fn scratch(&mut self, release: bool) -> usize {
-        if release {
-            self.rights = BTreeMap::new();
-        }
         crate::dataflow::vec_scratch(&mut self.dirty, release)
             + crate::dataflow::vec_scratch(&mut self.fks, release)
+            + crate::dataflow::vec_scratch(&mut self.rows, release)
+            + crate::dataflow::vec_scratch(&mut self.rights, release)
+    }
+
+    fn eval(&mut self, tx: &mut WriteTx, l: &L::Delta, r: &R::Delta, out: &mut Self::Gives) {
+        // on failure the tx has failed, and the graph stops after this node
+        let _ = self.run(tx, l, r, out);
+    }
+}
+
+/// [`Lookup`] with the key as its own foreign key: a same-key join of
+/// two registers, [`Keyed::with`] and [`Keyed::left_with`]. Its output is
+/// the same [`Looked`], with `fk` the identity, but it stores nothing at
+/// all: a right change at `k` touches only the left row at `k`, so it
+/// needs no index. A run recomputes each key either side changed, once,
+/// as of the run's start and end.
+pub struct SameKey<L: State, R: State, O> {
+    looked: Looked<L, R, O>,
+    /// Scratch, reused across runs: the keys to recompute.
+    dirty: Vec<L::Key>,
+}
+
+impl<L: State, R: State, O> SameKey<L, R, O> {
+    /// `looked`'s `fk` must give the left key itself.
+    pub fn new(looked: Looked<L, R, O>) -> Self {
+        SameKey {
+            looked,
+            dirty: Vec::new(),
+        }
+    }
+}
+
+impl<L, R, O> SameKey<L, R, O>
+where
+    L: State,
+    R: State<Key = L::Key>,
+    O: Clone + PartialEq + Send + 'static,
+{
+    fn run(
+        &mut self,
+        tx: &mut WriteTx,
+        l: &L::Delta,
+        r: &R::Delta,
+        out: &mut Register<L::Key, Mergeless<O>>,
+    ) -> Result<()> {
+        self.dirty.clear();
+        dirty_keys_into::<L>(l, &mut self.dirty);
+        dirty_keys_into::<R>(r, &mut self.dirty);
+        self.dirty.sort_unstable();
+        self.dirty.dedup();
+        for k in &self.dirty {
+            let old = self.looked.get(tx, k, When::Old)?;
+            let new = self.looked.get(tx, k, When::New)?;
+            let change = match (old, new) {
+                (None, None) => continue,
+                (Some(o), Some(n)) if o == n => continue,
+                (None, Some(n)) => Change::Insert(n),
+                (Some(o), None) => Change::Delete(o),
+                (Some(o), Some(n)) => Change::Replace(o, n),
+            };
+            out.absorb_one(k.clone(), change);
+        }
+        Ok(())
+    }
+}
+
+impl<L, R, O> Binary for SameKey<L, R, O>
+where
+    L: State,
+    R: State<Key = L::Key>,
+    O: Clone + PartialEq + Send + 'static,
+{
+    type Left = L::Delta;
+    type Right = R::Delta;
+    type Gives = Register<L::Key, Mergeless<O>>;
+    type State = ();
+
+    fn state(&self) {}
+
+    fn scratch(&mut self, release: bool) -> usize {
+        crate::dataflow::vec_scratch(&mut self.dirty, release)
     }
 
     fn eval(&mut self, tx: &mut WriteTx, l: &L::Delta, r: &R::Delta, out: &mut Self::Gives) {
@@ -387,6 +491,9 @@ where
     /// rows. A view defined from it does keep them: a view's
     /// subscriptions need its own keyspace. A side whose rows no
     /// operator keeps is arranged first, as for [`with`](Self::with).
+    ///
+    /// To join on the key itself, use [`with`](Self::with) or
+    /// [`left_with`](Self::left_with): the same output with no index.
     pub fn lookup<FK, B, O, X, P, F>(
         &self,
         other: &impl KeyedFeed<FK, B>,
@@ -409,6 +516,110 @@ where
         let index: ForeignKeyIndex<FK, K> = b.id(&format!("{name}.index"));
         let node = b.graph.binary(l, r, Lookup::new(looked.clone(), index));
         drop(b);
+        let changes = Changes::at(node);
+        let origin = KeyedOrigin::computed(DynKeyed::new(looked), changes.clone());
+        Rows::at_register(changes, origin, self.flow.build.clone(), name.into())
+    }
+
+    /// Inner join against a register on the same key: for each row
+    /// `(k, a)` whose key `other` has, `f(k, a, other[k])`, still keyed by
+    /// `k`. One row per key, so the result is a register: a view adopts
+    /// it as one and lookups chain off it. On a [`Grouped`] this is
+    /// [`Grouped::with`].
+    ///
+    /// It stores nothing, not even an index: a change on either side
+    /// touches only its own key, and the joined row is read from both
+    /// sides on demand, like a [`lookup`](Self::lookup)'s. A view defined
+    /// from it keeps the rows, as for a lookup. `f` must be pure: it runs
+    /// again on every read. For a LEFT JOIN, keeping rows `other` lacks,
+    /// use [`left_with`](Self::left_with).
+    ///
+    /// ```
+    /// use bog::schema::{Declare, MapView, Schema, Table};
+    ///
+    /// #[derive(Schema)]
+    /// struct Shop {
+    ///     albums: Table<u32, String>,
+    ///     /// album -> units in stock
+    ///     stock: Table<u32, i64>,
+    ///     /// album -> (title, stock), for albums counted in stock
+    ///     #[view]
+    ///     shelf: MapView<u32, (String, i64)>,
+    ///     /// album -> (title, stock if counted)
+    ///     #[view]
+    ///     catalog: MapView<u32, (String, Option<i64>)>,
+    /// }
+    ///
+    /// impl Declare for Shop {
+    ///     fn declare(b: &mut ShopBuilder) {
+    ///         let shelf = b.albums.with(&b.stock, |_, title, n| (title.clone(), *n));
+    ///         b.shelf.define(&shelf);
+    ///         let catalog = b.albums.left_with(&b.stock, |_, title, n| (title.clone(), n.copied()));
+    ///         b.catalog.define(&catalog);
+    ///     }
+    /// }
+    ///
+    /// let db = Shop::memory().build()?;
+    /// db.write(|tx| {
+    ///     tx.albums.upsert(7, "Blue".into())?;
+    ///     tx.albums.upsert(8, "Green".into())?;
+    ///     tx.stock.upsert(7, 3)
+    /// })?;
+    /// db.read(|r| -> bog::Result<()> {
+    ///     assert_eq!(r.shelf.get(&7)?, Some(("Blue".into(), 3)));
+    ///     assert_eq!(r.shelf.get(&8)?, None);
+    ///     assert_eq!(r.catalog.get(&8)?, Some(("Green".into(), None)));
+    ///     Ok(())
+    /// })?;
+    /// # Ok::<(), bog::Error>(())
+    /// ```
+    pub fn with<B, O, F>(&self, other: &impl KeyedFeed<K, B>, f: F) -> Keyed<K, O>
+    where
+        B: Data,
+        O: Data,
+        F: Fn(&K, &A, &B) -> O + Send + Sync + 'static,
+    {
+        self.same_key(
+            "with",
+            other,
+            Arc::new(move |k, a, b| b.map(|b| f(k, a, b))),
+        )
+    }
+
+    /// LEFT JOIN against a register on the same key: for each row
+    /// `(k, a)`, `f(k, a, other[k])`, where `f` sees `None` if `other`
+    /// lacks `k`. Every row has an output, under its own key. Stores
+    /// nothing, as for [`with`](Self::with), and `f` must be pure the
+    /// same way.
+    pub fn left_with<B, O, F>(&self, other: &impl KeyedFeed<K, B>, f: F) -> Keyed<K, O>
+    where
+        B: Data,
+        O: Data,
+        F: Fn(&K, &A, Option<&B>) -> O + Send + Sync + 'static,
+    {
+        self.same_key(
+            "left_with",
+            other,
+            Arc::new(move |k, a, b| Some(f(k, a, b))),
+        )
+    }
+
+    fn same_key<B: Data, O: Data>(
+        &self,
+        kind: &str,
+        other: &impl KeyedFeed<K, B>,
+        f: LookupWith<K, A, B, O>,
+    ) -> Keyed<K, O> {
+        let name = self.flow.name(kind, Some(&other.label()));
+        let (l, ls) = arranged(self, &format!("{name}.left"));
+        let (r, rs) = arranged(other, &format!("{name}.right"));
+        let looked = Looked::new(ls, rs, Arc::new(|k: &K, _: &A| Some(k.clone())), f);
+        let node = self
+            .flow
+            .build
+            .borrow_mut()
+            .graph
+            .binary(l, r, SameKey::new(looked.clone()));
         let changes = Changes::at(node);
         let origin = KeyedOrigin::computed(DynKeyed::new(looked), changes.clone());
         Rows::at_register(changes, origin, self.flow.build.clone(), name.into())
