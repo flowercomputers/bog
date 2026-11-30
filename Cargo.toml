@@ -8,12 +8,12 @@ default = ["derive"]
 derive = ["dep:bog-derive"]
 
 [dependencies]
-arc-swap = "1.9.3"
+arc-swap = "1"
 bog-derive = { path = "derive", optional = true }
-bytes = "1.12.1"
-crc32fast = "1.5.4"
-papaya = "0.2.5"
-smallvec = "1.16.4"
+bytes = "1"
+crc32fast = "1"
+papaya = "0"
+smallvec = "1"
 
 [[test]]
 name = "crash"
