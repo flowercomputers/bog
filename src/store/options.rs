@@ -19,6 +19,15 @@ pub struct StoreOptions {
     pub block_size: usize,
     /// Bytes of table blocks to keep cached.
     pub cache_size: usize,
+    /// Bytes of tables to serve from mappings of their files, read in
+    /// place with no cache between. Tables are mapped, the most read for
+    /// their size first, while they fit in this; the rest are read
+    /// through the cache. Mapped pages are the operating system's, which
+    /// keeps or drops them as it sees fit, so this should be memory the
+    /// machine can spare: a mapped table that does not fit in memory
+    /// reads slower than a cached one. Zero maps nothing; `usize::MAX`
+    /// maps everything.
+    pub map_size: usize,
     /// Compact once there are more checkpoint tables than this. Every
     /// table is checked on a read that misses memory, so this bounds read
     /// cost.
@@ -47,6 +56,7 @@ impl Default for StoreOptions {
             tx_memory_limit: 64 << 20,
             block_size: DEFAULT_BLOCK_SIZE,
             cache_size: 32 << 20,
+            map_size: 256 << 20,
             max_tables: 8,
             compaction_width: 4,
             max_layers: 8,
@@ -67,13 +77,17 @@ impl StoreOptions {
     /// | `memtable_limit` | 1/4 (commits wait at twice it) |
     /// | `tx_memory_limit` | 1/4 |
     /// | `cache_size` | 1/8 |
+    /// | `map_size` | 3/8 |
     /// | `graph_retain` | 1/32 |
     /// | `wal_limit` | at most 1/4, since open replays it into memory |
     ///
-    /// Together those are at most 29/32 of the budget; the rest is for
-    /// what has no limit of its own: table and run indexes, layers held
-    /// by old snapshots, and unread subscriptions. [`MemoryStats::total`]
-    /// is the figure to hold against the budget.
+    /// Without `map_size` those are at most 29/32 of the budget; the rest
+    /// is for what has no limit of its own: table and run indexes, layers
+    /// held by old snapshots, and unread subscriptions.
+    /// [`MemoryStats::total`] is the figure to hold against the budget.
+    /// Mapped tables are not in that figure: their pages belong to the
+    /// operating system, which takes them back when memory is short, and
+    /// the limits beside them are rarely all reached at once.
     pub fn resolved(&self) -> StoreOptions {
         let Some(budget) = self.memory_budget else {
             return *self;
@@ -88,6 +102,9 @@ impl StoreOptions {
         }
         if o.cache_size == default.cache_size {
             o.cache_size = budget / 8;
+        }
+        if o.map_size == default.map_size {
+            o.map_size = budget / 8 * 3;
         }
         if o.graph_retain == default.graph_retain {
             o.graph_retain = budget / 32;
@@ -127,6 +144,7 @@ impl StoreOptions {
             ("tx-memory-limit", self.tx_memory_limit as u64),
             ("block-size", self.block_size as u64),
             ("cache-size", self.cache_size as u64),
+            ("map-size", self.map_size as u64),
             ("max-tables", self.max_tables as u64),
             ("compaction-width", self.compaction_width as u64),
             ("max-layers", self.max_layers as u64),
@@ -139,6 +157,58 @@ impl StoreOptions {
     }
 }
 
+/// What a keyspace's rows in tables come to. A key written again, or
+/// deleted, since an older table was written is counted in each table
+/// that mentions it, so these are what is stored, not what a read sees.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RunTotals {
+    /// Rows, tombstones among them.
+    pub entries: u64,
+    /// Rows that record a deletion.
+    pub tombstones: u64,
+    /// Encoded keys, whole: before the table drops what neighbours share.
+    pub key_bytes: u64,
+    /// Encoded values.
+    pub value_bytes: u64,
+    /// What its blocks take in the file: the keys and values once
+    /// neighbours share what they can and, if the keyspace is
+    /// [compressed](crate::store::StoreBuilder::compressed), once the
+    /// blocks are.
+    pub block_bytes: u64,
+}
+
+impl RunTotals {
+    /// Encoded keys and values together.
+    pub fn bytes(&self) -> u64 {
+        self.key_bytes + self.value_bytes
+    }
+}
+
+impl std::ops::AddAssign for RunTotals {
+    fn add_assign(&mut self, other: Self) {
+        self.entries += other.entries;
+        self.tombstones += other.tombstones;
+        self.key_bytes += other.key_bytes;
+        self.value_bytes += other.value_bytes;
+        self.block_bytes += other.block_bytes;
+    }
+}
+
+/// One keyspace's rows in tables; see
+/// [`keyspace_totals`](crate::store::Shared::keyspace_totals).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyspaceTotals {
+    /// The keyspace's raw id.
+    pub id: u64,
+    /// Its key type's name and its merge's, to tell it by; empty for a
+    /// keyspace tables still hold that is no longer declared.
+    pub key: &'static str,
+    pub merge: &'static str,
+    /// Tables that hold some of it.
+    pub tables: usize,
+    pub totals: RunTotals,
+}
+
 /// Where the store's memory goes, and how much WAL the next open replays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryStats {
@@ -149,8 +219,14 @@ pub struct MemoryStats {
     pub wal_bytes: u64,
     /// Table blocks in the cache.
     pub cache_bytes: usize,
+    /// Bytes of the blocks served from mappings: the most their pages can
+    /// hold of the machine's memory. Not part of [`total`](Self::total).
+    pub mapped_bytes: u64,
     /// Table indexes, which stay in memory while the table is open.
     pub index_bytes: usize,
+    /// The tables' filters read so far. A filter is read the first time
+    /// a read asks it, and kept while its table is open.
+    pub filter_bytes: usize,
     /// Run indexes built or loaded so far, over layers and tables. Those
     /// of layers pinned only by old snapshots are not counted.
     pub run_index_bytes: usize,
@@ -182,6 +258,7 @@ impl MemoryStats {
         self.memtable_bytes
             + self.cache_bytes
             + self.index_bytes
+            + self.filter_bytes
             + self.run_index_bytes
             + self.pinned_bytes
             + self.tx_bytes
@@ -189,6 +266,25 @@ impl MemoryStats {
             + self.subscription_bytes
             + self.graph_bytes
     }
+}
+
+/// One table; see [`table_stats`](crate::store::Shared::table_stats).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TableStats {
+    /// The table's number, which names its file.
+    pub number: u64,
+    /// The newest epoch it covers.
+    pub epoch: u64,
+    /// Bytes on disk.
+    pub bytes: u64,
+    /// Bytes of it in blocks stored as they are, which a mapping can
+    /// serve; the rest is compressed, index or filters.
+    pub plain_bytes: u64,
+    /// Whether it is served from a mapping, not through the cache.
+    pub mapped: bool,
+    /// Blocks read from it, a read counting for half as much each minute
+    /// that passes. Sampled, so small counts are rough.
+    pub heat: f64,
 }
 
 /// What reads have cost since the store was opened; see
@@ -202,12 +298,21 @@ pub struct ReadStats {
     pub cache_misses: u64,
     /// Blocks dropped from the cache to stay within its size.
     pub cache_evictions: u64,
+    /// Block reads served from a mapped table, which the cache never
+    /// sees.
+    pub mapped_reads: u64,
     /// Point reads that searched a table's block: each one a block read
     /// counted above.
     pub table_probes: u64,
-    /// Of those, the ones whose block did not hold the key: what a
-    /// filter per table would save.
+    /// Of those, the ones whose block did not hold the key: what the
+    /// tables' filters let through, or had no filter for.
     pub table_probe_misses: u64,
+    /// Point reads of a table that its filter answered: the key is not
+    /// there, and no block was read to learn it.
+    pub filtered_probes: u64,
+    /// Tables a scan of one group did not open, their filters holding
+    /// nothing of the group.
+    pub filtered_scans: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

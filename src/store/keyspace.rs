@@ -49,6 +49,11 @@ pub(super) struct KeyspaceDecl {
     /// replacing it; false when they sum to nothing.
     pub(super) add_encoded:
         Option<fn(&mut Vec<u8>, &mut bool, Option<&[u8]>) -> Result<bool, DecodeError>>,
+    /// How many bytes at the front of an encoded key name its group;
+    /// see [`OrderedCodec::group_prefix`].
+    pub(super) group_prefix: fn(&[u8]) -> Option<usize>,
+    /// Whether its blocks in tables are compressed.
+    pub(super) compressed: bool,
     /// Run indexes, in slot order.
     pub(super) indexes: Vec<IndexKind>,
 }
@@ -62,8 +67,8 @@ where
     M::Value: Codec,
 {
     let total = match (
-        present.then(|| decode_all::<M::Value>(sum)).transpose()?,
-        amount.map(decode_all::<M::Value>).transpose()?,
+        present.then(|| M::decode_stored(sum)).transpose()?,
+        amount.map(M::decode_stored).transpose()?,
     ) {
         (Some(mut a), Some(b)) => {
             M::add(&mut a, &b);
@@ -74,7 +79,7 @@ where
     sum.clear();
     *present = total.is_some();
     if let Some(total) = &total {
-        total.encode(sum);
+        M::encode_stored(total, sum);
     }
     Ok(total.as_ref().is_some_and(|t| !M::consider_delete(t)))
 }
@@ -326,7 +331,7 @@ where
                 continue;
             }
             if let Some(sum) = &sum {
-                sum.encode(&mut value);
+                M::encode_stored(sum, &mut value);
             }
         } else {
             for it in its.iter_mut() {
@@ -334,7 +339,7 @@ where
             }
             // tombstones stay: older checkpoints below still hold the key
             if let Some(v) = v {
-                v.encode(&mut value);
+                M::encode_stored(v, &mut value);
             } else {
                 k.encode_ordered(&mut key);
                 rows(&key, None)?;

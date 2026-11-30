@@ -8,7 +8,8 @@
 //! - [`SeededMap`] for tables keyed by text from outside, seeded at
 //!   random as `std`'s are.
 //! - [`stable`] and [`Stable`] for hashes that are written to disk: their
-//!   output is the same on every platform and in every release.
+//!   output is the same on every platform and in every release. The
+//!   checksums of tables and the WAL are made of it too.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -54,6 +55,13 @@ pub(crate) fn map_with_capacity<K, V>(n: usize) -> Map<K, V> {
 /// output is fixed across platforms, builds and releases.
 pub fn stable(bytes: &[u8]) -> u64 {
     rapidhash_v3(bytes)
+}
+
+/// What is stored beside bytes on disk to tell whether they came back as
+/// they were written: the low half of their [`stable`] hash.
+#[inline]
+pub(crate) fn checksum(bytes: &[u8]) -> u32 {
+    stable(bytes) as u32
 }
 
 /// The stable hash of bytes given in pieces: what is hashed is the pieces

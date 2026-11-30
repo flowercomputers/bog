@@ -334,6 +334,24 @@ pub trait OrderedCodec: Ord + Sized + ResidentSize + Layout {
             .map(|x| 1 + x.encode_ordered_size())
             .sum::<usize>()
     }
+
+    /// Whether a tuple key ending in this type is a member of the group
+    /// named by the fields before it; [`Edge`](crate::dataflow::state::Edge)
+    /// is.
+    #[doc(hidden)]
+    const GROUP_MEMBER: bool = false;
+    /// Whether keys of this type group: a tuple whose last field is a
+    /// [`GROUP_MEMBER`](Self::GROUP_MEMBER).
+    #[doc(hidden)]
+    const GROUPED: bool = false;
+    /// How many bytes at the front of an encoded key of this type name
+    /// its group, if keys of this type [group](Self::GROUPED). Every key
+    /// of the group starts with those bytes and no other key does, so
+    /// tables can record which groups they hold.
+    #[doc(hidden)]
+    fn group_prefix(_encoded: &[u8]) -> Option<usize> {
+        None
+    }
 }
 
 /// Decode a value that must occupy the whole slice.
@@ -468,6 +486,8 @@ impl<T: ResidentSize> ResidentSize for crate::dataflow::state::Edge<T> {
 
 // Edge: Lo < Val(_) < Hi, matching tags 0 < 1 < 2.
 impl<T: OrderedCodec> OrderedCodec for crate::dataflow::state::Edge<T> {
+    const GROUP_MEMBER: bool = true;
+
     fn encode_ordered(&self, out: &mut Vec<u8>) {
         use crate::dataflow::state::Edge;
         match self {
@@ -671,17 +691,33 @@ impl<T: OrderedCodec, const N: usize> OrderedCodec for [T; N] {
     }
 }
 
-// Vec<T>, unordered: u32 length prefix, then elements.
+/// A length, as a [varint](crate::store::varint): one byte below 128.
+fn put_len(out: &mut Vec<u8>, len: usize) {
+    crate::store::varint::put(out, len as u64);
+}
+
+fn take_len(b: &mut &[u8]) -> Result<usize> {
+    let mut at = 0;
+    let len = crate::store::varint::take(b, b.len(), &mut at).ok_or(DecodeError::UnexpectedEof)?;
+    *b = &b[at..];
+    // a length that does not fit is longer than any input
+    usize::try_from(len).map_err(|_| DecodeError::UnexpectedEof)
+}
+
+fn len_size(len: usize) -> usize {
+    crate::store::varint::bytes(len as u64).1
+}
+
+// Vec<T>, unordered: its length, then elements.
 impl<T: Codec> Codec for Vec<T> {
     fn encode(&self, out: &mut Vec<u8>) {
-        let len = u32::try_from(self.len()).expect("vec too long");
-        len.encode(out);
+        put_len(out, self.len());
         for x in self {
             x.encode(out);
         }
     }
     fn decode(b: &mut &[u8]) -> Result<Self> {
-        let len = u32::decode(b)? as usize;
+        let len = take_len(b)?;
         // The length prefix is untrusted; a corrupt 0xFFFF_FFFF must not allocate 4 GiB
         // up front. Every non-zero-sized element costs at least one byte, so the
         // remaining input bounds the plausible count. (Zero-sized elements make the
@@ -697,7 +733,7 @@ impl<T: Codec> Codec for Vec<T> {
         for x in self {
             elsize += x.encode_size();
         }
-        4 + elsize
+        len_size(self.len()) + elsize
     }
 }
 
@@ -784,18 +820,17 @@ macro_rules! impl_str_codec {
     ($($t:ty),* $(,)?) => {$(
         impl Codec for $t {
             fn encode(&self, out: &mut Vec<u8>) {
-                let len = u32::try_from(self.len()).expect("string too long");
-                len.encode(out);
+                put_len(out, self.len());
                 out.extend_from_slice(self.as_bytes());
             }
             fn decode(b: &mut &[u8]) -> Result<Self> {
-                let len = u32::decode(b)? as usize;
+                let len = take_len(b)?;
                 let bytes = take_bytes(b, len)?;
                 let s = str::from_utf8(bytes).map_err(|_| DecodeError::InvalidUtf8)?;
                 Ok(<$t>::from(s))
             }
             fn encode_size(&self) -> usize {
-                4 + self.as_bytes().len()
+                len_size(self.len()) + self.as_bytes().len()
             }
         }
         impl OrderedCodec for $t {
@@ -842,6 +877,25 @@ macro_rules! impl_tuple_codec {
             }
             fn encode_ordered_size(&self) -> usize {
                 0 $( + self.$idx.encode_ordered_size() )+
+            }
+
+            const GROUPED: bool = {
+                let member = [$( <$name as OrderedCodec>::GROUP_MEMBER ),+];
+                member.len() > 1 && member[member.len() - 1]
+            };
+            fn group_prefix(encoded: &[u8]) -> Option<usize> {
+                if !Self::GROUPED {
+                    return None;
+                }
+                // every field but the last
+                let fields = [$( $idx ),+].len();
+                let mut rest = encoded;
+                $(
+                    if $idx + 1 < fields {
+                        <$name as OrderedCodec>::decode_ordered(&mut rest).ok()?;
+                    }
+                )+
+                Some(encoded.len() - rest.len())
             }
         }
     };
@@ -988,6 +1042,83 @@ mod resident_size_tests {
 
         let pair = (Box::<str>::from("hello"), 3i32);
         assert_eq!(pair.resident_size(), size_of::<(Box<str>, i32)>() + 5);
+    }
+}
+
+#[cfg(test)]
+mod length_tests {
+    use super::*;
+
+    fn encoded<T: Codec>(v: &T) -> Vec<u8> {
+        let mut b = Vec::new();
+        v.encode(&mut b);
+        assert_eq!(b.len(), v.encode_size(), "the size is known beforehand");
+        b
+    }
+
+    #[test]
+    fn strings_and_vectors_spend_a_byte_on_a_short_length() {
+        assert_eq!(encoded(&"abc".to_string()), [3, b'a', b'b', b'c']);
+        assert_eq!(encoded(&String::new()), [0]);
+        assert_eq!(encoded(&vec![1u16, 2, 3]).len(), 1 + 6);
+        let long = "x".repeat(200);
+        let bytes = encoded(&long);
+        assert_eq!(bytes.len(), 2 + 200);
+        assert_eq!(decode_all::<String>(&bytes).unwrap(), long);
+        let nested = vec![vec!["a".to_string()], vec![], vec!["bc".to_string(); 130]];
+        assert_eq!(
+            decode_all::<Vec<Vec<String>>>(&encoded(&nested)).unwrap(),
+            nested
+        );
+    }
+
+    #[test]
+    fn a_length_that_overruns_is_an_error_and_allocates_nothing() {
+        // five bytes of length claiming four gigabytes, then nothing
+        let huge = [0xff, 0xff, 0xff, 0xff, 0x0f];
+        assert!(decode_all::<String>(&huge).is_err());
+        assert!(decode_all::<Vec<u64>>(&huge).is_err());
+        // a length cut short
+        assert!(decode_all::<String>(&[0x80]).is_err());
+        assert!(decode_all::<Vec<u8>>(&[]).is_err());
+        // more length bytes than a length has
+        assert!(decode_all::<String>(&[0xff; 11]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod group_prefix_tests {
+    use super::*;
+    use crate::dataflow::state::Edge;
+
+    fn encoded<K: OrderedCodec>(k: &K) -> Vec<u8> {
+        let mut b = Vec::new();
+        k.encode_ordered(&mut b);
+        b
+    }
+
+    #[test]
+    fn a_key_ending_in_an_edge_groups_by_what_comes_before_it() {
+        type Pair = (u32, Edge<u32>);
+        const { assert!(Pair::GROUPED) };
+        let key = encoded(&(7u32, Edge::Val(9u32)));
+        assert_eq!(Pair::group_prefix(&key), Some(4));
+        // the group's bounds and members all start with its prefix
+        for edge in [Edge::Lo, Edge::Val(0), Edge::Hi] {
+            assert!(encoded(&(7u32, edge)).starts_with(&key[..4]));
+        }
+        assert!(!encoded(&(8u32, Edge::<u32>::Lo)).starts_with(&key[..4]));
+
+        // a prefix of several fields, one of no fixed length
+        type Triple = (String, u8, Edge<u8>);
+        let key = encoded(&("ab".to_string(), 3u8, Edge::Val(1u8)));
+        let prefix = encoded(&("ab".to_string(), 3u8));
+        assert_eq!(Triple::group_prefix(&key), Some(prefix.len()));
+        assert_eq!(Triple::group_prefix(&key[..2]), None, "cut short");
+
+        // nothing else groups
+        const { assert!(!<(u32, u32)>::GROUPED && !<(Edge<u32>,)>::GROUPED && !u32::GROUPED) };
+        assert_eq!(<(u32, u32)>::group_prefix(&encoded(&(1u32, 2u32))), None);
     }
 }
 

@@ -70,7 +70,7 @@ impl<'s> Snapshot<'s> {
             for table in tables {
                 if let Some((block, range)) = table.get(ks, &probe, &self.store.cache)? {
                     let value = range
-                        .map(|r| decode_all::<M::Value>(&block[r]))
+                        .map(|r| M::decode_stored(&block[r]))
                         .transpose()
                         .map_err(|e| {
                             Error::corrupt(table.path(), 0, format!("keyspace {ks}: {e}"))
@@ -94,6 +94,7 @@ impl<'s> Snapshot<'s> {
     where
         K: OrderedCodec + 'static,
         M: Merge,
+        M::Value: Codec,
     {
         let ks = keyspace.raw();
         Lookup {
@@ -116,6 +117,7 @@ impl<'s> Snapshot<'s> {
                 .collect(),
             ks,
             probe: Vec::new(),
+            decode: M::decode_stored,
         }
     }
 
@@ -241,7 +243,19 @@ impl<'s> Snapshot<'s> {
                     sources.push(Source::layer(tree, lo, up, rev));
                 }
             }
+            // a scan within one group opens only the tables that hold
+            // some of it
+            let group = match K::GROUPED {
+                true => group_bounds(lo, up),
+                false => None,
+            };
             for table in self.version.tables_for(ks) {
+                if let Some((prefix, lo, hi)) = &group
+                    && !table.may_hold_group(ks, &lo[..*prefix], lo, hi)
+                {
+                    self.store.cache.filtered_scan();
+                    continue;
+                }
                 sources.push(Source::table(
                     table.cursor(ks, Some(&self.store.cache)),
                     ks,
@@ -251,6 +265,28 @@ impl<'s> Snapshot<'s> {
         }
         Cursor::new(sources, lower, upper, rev, tx)
     }
+}
+
+/// If every key within the bounds is of one group: how many bytes name
+/// the group, and the bounds encoded.
+fn group_bounds<K: OrderedCodec>(
+    lo: Bound<&K>,
+    hi: Bound<&K>,
+) -> Option<(usize, Vec<u8>, Vec<u8>)> {
+    let (Bound::Included(lo) | Bound::Excluded(lo)) = lo else {
+        return None;
+    };
+    let (Bound::Included(hi) | Bound::Excluded(hi)) = hi else {
+        return None;
+    };
+    let encode = |k: &K| {
+        let mut b = Vec::with_capacity(k.encode_ordered_size());
+        k.encode_ordered(&mut b);
+        b
+    };
+    let (lo, hi) = (encode(lo), encode(hi));
+    let prefix = K::group_prefix(&lo)?;
+    hi.starts_with(&lo[..prefix]).then_some((prefix, lo, hi))
 }
 
 /// Add `amount` to `sum`, which starts as nothing.
@@ -273,6 +309,8 @@ pub(crate) struct Lookup<'a, K, V> {
     pub(super) tables: Vec<TableCursor<'a>>,
     pub(super) ks: u64,
     pub(super) probe: Vec<u8>,
+    /// Reads a value as the keyspace's tables keep it.
+    pub(super) decode: fn(&[u8]) -> std::result::Result<V, DecodeError>,
 }
 
 impl<'a, K: OrderedCodec, V: Codec + Clone> Lookup<'a, K, V> {
@@ -288,12 +326,16 @@ impl<'a, K: OrderedCodec, V: Codec + Clone> Lookup<'a, K, V> {
         }
         self.probe.clear();
         key.encode_ordered(&mut self.probe);
+        let hash = crate::store::filter::key_hash(&self.probe);
         for t in &mut self.tables {
+            if !t.may_hold(&self.probe, hash)? {
+                continue;
+            }
             t.seek(&self.probe)?;
             if let Some((k, v)) = t.current()
                 && k == &self.probe[..]
             {
-                let v = v.map(decode_all::<V>).transpose().map_err(|e| {
+                let v = v.map(self.decode).transpose().map_err(|e| {
                     Error::corrupt(t.path(), 0, format!("keyspace {}: {e}", self.ks))
                 })?;
                 return Ok(v.map(Cow::Owned));

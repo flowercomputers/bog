@@ -27,6 +27,7 @@ mod maintenance;
 mod options;
 mod recovery;
 mod snapshot;
+mod tier;
 mod wal;
 mod writer;
 
@@ -43,22 +44,24 @@ use writer::*;
 
 pub mod codec;
 pub mod cursor;
+pub(crate) mod filter;
 pub mod index;
 pub(crate) mod manifest;
 pub mod merge;
 pub mod subscribe;
 pub(crate) mod table;
 pub mod txn;
+pub(crate) mod varint;
 
 use arc_swap::ArcSwap;
 
-use crate::hash::{Map, Set, map_with_capacity};
+use crate::hash::{Map, Set, checksum, map_with_capacity};
 
 use crate::{
     dataflow::graph::{DEFAULT_GRAPH_RETAIN, Fingerprint},
     error::{Error, IoContext, Result},
     store::DurabilityPolicyCadence::Never,
-    store::codec::{Codec, DecodeError, OrderedCodec, ResidentSize, decode_all},
+    store::codec::{Codec, DecodeError, OrderedCodec, ResidentSize},
     store::cursor::{Cursor, Source, empty_bounds},
     store::index::{
         Aux, EncodedBuilder, IndexKind, IndexedRun, LayerIndexes, Run, RunIndex, table_index,
@@ -119,6 +122,12 @@ pub struct Shared {
     /// Checkpoint blocks, shared by every table and snapshot.
     cache: BlockCache,
     opts: StoreOptions,
+    /// The plan of which tables are mapped; see [`tier`].
+    tiers: Mutex<tier::Tiers>,
+    /// When the next plan is due, in milliseconds since `opened`;
+    /// `u64::MAX` for not until the tables change.
+    replan_at: AtomicU64,
+    opened: std::time::Instant,
     /// WAL bytes the next open would replay. Written under the writer
     /// lock; atomic so stats can read it while a tx is open.
     wal_bytes: AtomicU64,
@@ -221,6 +230,9 @@ impl Store {
             keyspaces,
             cache: BlockCache::new(opts.cache_size),
             opts,
+            tiers: Mutex::default(),
+            replan_at: AtomicU64::new(u64::MAX),
+            opened: std::time::Instant::now(),
             wal_bytes: AtomicU64::new(wal_bytes),
             subscribers: Mutex::new(Map::default()),
             subscription_bytes: Arc::default(),
@@ -240,6 +252,7 @@ impl Store {
             fail_merges: AtomicBool::new(false),
             _lock: lock,
         });
+        shared.plan_tiers();
         Store { shared }
     }
 }
@@ -271,7 +284,12 @@ impl Shared {
             memtable_bytes: version.resident_bytes,
             wal_bytes: self.wal_bytes.load(Relaxed),
             cache_bytes: self.cache.used(),
+            mapped_bytes: (version.tables.iter())
+                .filter(|t| t.is_mapped())
+                .map(|t| t.plain_bytes())
+                .sum(),
             index_bytes: version.tables.iter().map(|t| t.index_bytes()).sum(),
+            filter_bytes: version.tables.iter().map(|t| t.filter_bytes()).sum(),
             run_index_bytes: self.run_index_bytes(&version),
             tables: version.tables.len(),
             layers: version.layers.len(),
@@ -281,6 +299,32 @@ impl Shared {
             subscription_bytes: self.subscription_bytes.load(Relaxed),
             graph_bytes: self.graph_bytes.load(Relaxed),
         }
+    }
+
+    /// What each keyspace's rows in tables come to, largest first: where
+    /// the store's bytes on disk are. Read from the tables' indexes, so
+    /// it costs no I/O. Rows still in memory are not counted, and a key
+    /// that several tables mention is counted in each.
+    pub fn keyspace_totals(&self) -> Vec<KeyspaceTotals> {
+        let version = self.current.load();
+        let mut by_id: Map<u64, KeyspaceTotals> = Map::default();
+        for table in version.tables.iter() {
+            for id in table.keyspaces() {
+                let decl = self.keyspaces.get(&id);
+                let entry = by_id.entry(id).or_insert(KeyspaceTotals {
+                    id,
+                    key: decl.map_or("", |d| d.key),
+                    merge: decl.map_or("", |d| d.merge),
+                    tables: 0,
+                    totals: RunTotals::default(),
+                });
+                entry.tables += 1;
+                entry.totals += table.totals(id);
+            }
+        }
+        let mut all: Vec<_> = by_id.into_values().collect();
+        all.sort_by_key(|k| (std::cmp::Reverse(k.totals.bytes()), k.id));
+        all
     }
 
     /// The size limits in force: the options the store was built with,
@@ -372,6 +416,7 @@ impl Shared {
 
 impl Store {
     pub fn snapshot(&self) -> Snapshot<'_> {
+        self.replan_if_due();
         let mut map = self.snapshots();
         let version = self.current.load_full();
         *map.entry(version.epoch).or_default() += 1;

@@ -1,4 +1,5 @@
 use super::*;
+use crate::store::codec::decode_all;
 use crate::{dataflow::Register, store::merge::Change, store::merge::Tally};
 
 const KS: KeyspaceId<u8, i64> = KeyspaceId::new(3);
@@ -112,18 +113,16 @@ fn wal_gets_one_checksummed_frame_per_tx() {
     let bytes = fs::read(dir.join("000001.wal")).unwrap();
     fs::remove_dir_all(&dir).unwrap();
 
-    let mut rest = &bytes[..];
+    let mut rest = &bytes[WAL_MAGIC.len()..];
     let mut frames = Vec::new();
     while !rest.is_empty() {
         let (epoch, payload, used) = parse_frame(rest).unwrap();
         // one keyspace section: id, length, then (u8 key, Option<i64>)*
-        assert_eq!(
-            u64::from_le_bytes(payload[..8].try_into().unwrap()),
-            KS.raw()
-        );
-        let body_len = u64::from_le_bytes(payload[8..16].try_into().unwrap()) as usize;
-        assert_eq!(16 + body_len, payload.len());
-        frames.push((epoch, payload[16..].to_vec()));
+        let (ks, body, end) = parse_section(payload).unwrap();
+        assert_eq!((ks, end), (KS.raw(), payload.len()));
+        // a frame this small spends a byte each on its epoch and lengths
+        assert_eq!(used, 4 + 1 + 1 + 8 + 1 + body.len());
+        frames.push((epoch, body.to_vec()));
         rest = &rest[used..];
     }
     // epoch 1: key 1 -> Some(10), key 2 -> Some(20)
@@ -179,7 +178,8 @@ fn torn_tail_is_sealed_and_later_commits_survive() {
     // a crash mid-append: chop the last frame in half
     let wal = dir.join("000001.wal");
     let full = fs::read(&wal).unwrap();
-    let (_, _, first) = parse_frame(&full).unwrap();
+    let (_, _, used) = parse_frame(&full[WAL_MAGIC.len()..]).unwrap();
+    let first = WAL_MAGIC.len() + used;
     let torn = first + (full.len() - first) / 2;
     fs::write(&wal, &full[..torn]).unwrap();
     {
@@ -219,7 +219,11 @@ fn torn_tail_is_sealed_and_later_commits_survive() {
     bytes[first - 1] ^= 0xff;
     fs::write(&wal, &bytes).unwrap();
     let err = open(&dir, DurabilityPolicy::RELAXED).err().unwrap();
-    assert!(matches!(err, Error::Corrupt { offset: 0, .. }), "{err}");
+    let at = WAL_MAGIC.len() as u64;
+    assert!(
+        matches!(err, Error::Corrupt { offset, .. } if offset == at),
+        "{err}"
+    );
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -658,7 +662,8 @@ fn a_damaged_checkpoint_is_corruption() {
 #[test]
 fn checkpoint_moves_data_out_of_memory_and_reads_page_it_in() {
     let dir = tmpdir("evict");
-    let store = open(&dir, DurabilityPolicy::RELAXED).unwrap();
+    // through the cache: a mapped table pages itself in
+    let store = open_with(&dir, DurabilityPolicy::RELAXED, |b| b.map_size(0)).unwrap();
     put(&store, &[(1, Some(10)), (2, Some(20))]);
     put(&store, &[(2, None)]);
     store.checkpoint().unwrap();
@@ -715,6 +720,7 @@ fn large_checkpoints_read_through_a_small_cache() {
             .keyspace(KS)
             .keyspace(BIG)
             .cache_size(16 << 10)
+            .map_size(0)
             .build()
             .unwrap()
     };
@@ -914,12 +920,315 @@ fn open_checkpoints_when_the_last_run_left_too_much() {
 }
 
 #[test]
+fn keyspace_totals_say_what_the_tables_hold() {
+    let dir = tmpdir("totals");
+    let store = open(&dir, DurabilityPolicy::RELAXED).unwrap();
+    put(&store, &[(1, Some(10)), (2, Some(20))]);
+    // in memory only: nothing yet
+    assert_eq!(store.keyspace_totals(), []);
+    store.checkpoint().unwrap();
+    let totals = store.keyspace_totals();
+    let [ks] = &totals[..] else {
+        panic!("{totals:?}")
+    };
+    assert_eq!((ks.id, ks.tables), (KS.raw(), 1));
+    assert!(ks.key.ends_with("u8"), "{}", ks.key);
+    let two = RunTotals {
+        entries: 2,
+        tombstones: 0,
+        key_bytes: 2,
+        value_bytes: 16,
+        block_bytes: ks.totals.block_bytes,
+    };
+    assert_eq!(ks.totals, two);
+    assert_eq!(ks.totals.bytes(), 18);
+    drop(store);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_compressed_keyspace_takes_less_room_and_reads_back_either_way() {
+    const BIG: KeyspaceId<u32, i64> = KeyspaceId::new(8);
+    let fill = |store: &Store| {
+        let mut tx = store.begin().unwrap();
+        let mut ks = tx.keyspace(BIG);
+        for i in 0..20_000u32 {
+            ks.absorb(i, Change::Insert(i as i64 * 3)).unwrap();
+        }
+        store.finish(tx).unwrap();
+        store.checkpoint().unwrap();
+    };
+    let check = |store: &Store| {
+        let snap = store.snapshot();
+        for i in 0..20_000u32 {
+            assert_eq!(snap.get(BIG, &i).unwrap().as_deref(), Some(&(i as i64 * 3)));
+        }
+        let all: Vec<(u32, i64)> = snap
+            .range(BIG, ..)
+            .map(|r| r.map(|(k, v)| (*k, *v)).unwrap())
+            .collect();
+        assert_eq!(all.len(), 20_000);
+        assert_eq!(all[19_999], (19_999, 59_997));
+    };
+    let held = |store: &Store| {
+        let totals = store.keyspace_totals();
+        let big = totals.iter().find(|k| k.id == BIG.raw()).unwrap();
+        (big.totals.bytes(), big.totals.block_bytes)
+    };
+    let plain_dir = tmpdir("lz4-plain");
+    let plain = StoreBuilder::new(DurabilityPolicy::RELAXED)
+        .dir(&plain_dir)
+        .keyspace(BIG)
+        .build()
+        .unwrap();
+    fill(&plain);
+    let (rows, as_they_are) = held(&plain);
+    drop(plain);
+    fs::remove_dir_all(&plain_dir).unwrap();
+
+    let dir = tmpdir("lz4");
+    let build = |compressed: bool| {
+        let b = StoreBuilder::new(DurabilityPolicy::RELAXED)
+            .dir(&dir)
+            .keyspace(KS)
+            .keyspace(BIG)
+            .map_size(usize::MAX);
+        match compressed {
+            true => b.compressed(BIG),
+            false => b,
+        }
+        .build()
+        .unwrap()
+    };
+    let store = build(true);
+    fill(&store);
+    let (same_rows, packed) = held(&store);
+    assert_eq!(same_rows, rows);
+    assert!(packed < as_they_are * 7 / 8, "{packed} of {as_they_are}");
+    check(&store);
+    // nothing in the table is a mapping's to serve, so it is not mapped
+    let tables = store.table_stats();
+    assert_eq!(tables.len(), 1);
+    assert_eq!((tables[0].plain_bytes, tables[0].mapped), (0, false));
+    let reads = store.read_stats();
+    assert_eq!(reads.mapped_reads, 0);
+    assert!(reads.cache_misses > 0);
+    // the cache holds the blocks as they were before compression
+    assert!(store.stats().cache_bytes as u64 > packed);
+
+    // beside a keyspace that is not compressed, each is read its own way
+    put(&store, &[(1, Some(10))]);
+    store.checkpoint().unwrap();
+    store.compact().unwrap();
+    let tables = store.table_stats();
+    assert_eq!(tables.len(), 1);
+    assert!(tables[0].plain_bytes > 0 && tables[0].mapped, "{tables:?}");
+    assert_eq!(held(&store), (rows, packed));
+    assert_eq!(read(&store, 1), Some(10));
+    assert_eq!(store.read_stats().mapped_reads, 1);
+    check(&store);
+    assert_eq!(store.read_stats().mapped_reads, 1);
+    drop(store);
+
+    // no longer asked for: what is there still reads, and is rewritten
+    // as it is when the table next is
+    let store = build(false);
+    check(&store);
+    assert_eq!(held(&store), (rows, packed));
+    put(&store, &[(2, Some(20))]);
+    store.checkpoint().unwrap();
+    store.compact().unwrap();
+    assert_eq!(held(&store), (rows, as_they_are));
+    check(&store);
+    assert!(store.read_stats().mapped_reads > 20_000);
+    drop(store);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn tables_are_mapped_while_they_fit_and_the_plan_follows_the_reads() {
+    const BIG: KeyspaceId<u32, i64> = KeyspaceId::new(8);
+    let dir = tmpdir("tiers");
+    let build = |map_size: usize| {
+        StoreBuilder::new(DurabilityPolicy::RELAXED)
+            .dir(&dir)
+            .keyspace(KS)
+            .keyspace(BIG)
+            .map_size(map_size)
+            .build()
+            .unwrap()
+    };
+    let check = |store: &Store, keys: Range<u32>| {
+        let snap = store.snapshot();
+        for i in keys {
+            assert_eq!(snap.get(BIG, &i).unwrap().as_deref(), Some(&(i as i64 * 3)));
+        }
+    };
+    // two tables of a size
+    {
+        let store = build(0);
+        for half in [0..10_000u32, 10_000..20_000] {
+            let mut tx = store.begin().unwrap();
+            let mut ks = tx.keyspace(BIG);
+            for i in half {
+                ks.absorb(i, Change::Insert(i as i64 * 3)).unwrap();
+            }
+            store.finish(tx).unwrap();
+            store.checkpoint().unwrap();
+        }
+        check(&store, 0..20_000);
+        let tables = store.table_stats();
+        assert_eq!(tables.len(), 2);
+        assert!(tables.iter().all(|t| !t.mapped), "{tables:?}");
+        assert!(tables.iter().all(|t| t.heat > 5_000.0), "{tables:?}");
+        assert_eq!(store.stats().mapped_bytes, 0);
+        assert_eq!(store.read_stats().mapped_reads, 0);
+    }
+    {
+        let store = build(usize::MAX);
+        let tables = store.table_stats();
+        assert!(tables.iter().all(|t| t.mapped), "{tables:?}");
+        let all: u64 = tables.iter().map(|t| t.plain_bytes).sum();
+        assert_eq!(store.stats().mapped_bytes, all);
+        check(&store, 0..20_000);
+        let reads = store.read_stats();
+        assert_eq!((reads.cache_hits, reads.cache_misses), (0, 0));
+        assert!(reads.mapped_reads >= 20_000);
+        // a table made while the store is open is planned for as it lands
+        put(&store, &[(1, Some(10))]);
+        store.checkpoint().unwrap();
+        let tables = store.table_stats();
+        assert!(tables.len() == 3 && tables.iter().all(|t| t.mapped));
+        store.compact().unwrap();
+        let tables = store.table_stats();
+        assert!(tables.len() == 1 && tables[0].mapped, "{tables:?}");
+        assert_eq!(read(&store, 1), Some(10));
+    }
+    fs::remove_dir_all(&dir).unwrap();
+
+    // room for one of two: the newer to begin with, then whichever is read
+    let store = build(0);
+    for half in [0..10_000u32, 10_000..20_000] {
+        let mut tx = store.begin().unwrap();
+        let mut ks = tx.keyspace(BIG);
+        for i in half {
+            ks.absorb(i, Change::Insert(i as i64 * 3)).unwrap();
+        }
+        store.finish(tx).unwrap();
+        store.checkpoint().unwrap();
+    }
+    let sizes: Vec<u64> = (store.table_stats().iter())
+        .map(|t| t.plain_bytes)
+        .collect();
+    drop(store);
+    let store = build((sizes[0].max(sizes[1]) * 3 / 2) as usize);
+    let mapped =
+        |store: &Store| -> Vec<bool> { store.table_stats().iter().map(|t| t.mapped).collect() };
+    assert_eq!(mapped(&store).iter().filter(|&&m| m).count(), 1);
+    let was = mapped(&store);
+    // read the table that is not mapped
+    let cold = if was[0] { 10_000..20_000 } else { 0..10_000 };
+    check(&store, cold.clone());
+    store.plan_tiers();
+    let now = mapped(&store);
+    assert_eq!(now, [!was[0], !was[1]], "the read table took the room");
+    assert_eq!(
+        store.stats().mapped_bytes,
+        sizes[if now[0] { 0 } else { 1 }]
+    );
+    // and nothing moves while the reads stay where they are
+    check(&store, cold);
+    store.plan_tiers();
+    assert_eq!(mapped(&store), now);
+    check(&store, 0..20_000);
+    drop(store);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn filters_spare_reads_of_tables_without_the_key_or_the_group() {
+    use crate::dataflow::state::Edge;
+    const GROUPS: KeyspaceId<(u32, Edge<u32>), Tally> = KeyspaceId::new(21);
+    let dir = tmpdir("filters");
+    let store = StoreBuilder::new(DurabilityPolicy::RELAXED)
+        .dir(&dir)
+        .keyspace(KS)
+        .keyspace(GROUPS)
+        .build()
+        .unwrap();
+    // two tables: each holds every other key, and every other group
+    for half in 0..2u32 {
+        let keys: Vec<_> = (half as u8..200)
+            .step_by(2)
+            .map(|k| (k, Some(k as i64)))
+            .collect();
+        put(&store, &keys);
+        let mut tx = store.begin().unwrap();
+        let mut ks = tx.keyspace(GROUPS);
+        for g in (half..400).step_by(2) {
+            for m in 0..3 {
+                ks.add((g, Edge::Val(m)), 1).unwrap();
+            }
+        }
+        store.finish(tx).unwrap();
+        store.checkpoint().unwrap();
+    }
+    assert_eq!(store.stats().tables, 2);
+
+    // a key is in one table: found in the newer, or filtered out of it
+    // and found in the older
+    for k in 0..200u8 {
+        assert_eq!(read(&store, k), Some(k as i64));
+    }
+    assert_eq!(read(&store, 250), None);
+    let reads = store.read_stats();
+    assert!(reads.filtered_probes >= 95, "{reads:?}");
+    assert!(reads.table_probe_misses <= 7, "{reads:?}");
+    assert!(store.stats().filter_bytes > 0);
+
+    // a group is in one table, and its scan opens only that one
+    let snap = store.snapshot();
+    let before = store.read_stats().filtered_scans;
+    for g in 0..400u32 {
+        let rows: Vec<_> = snap
+            .range(GROUPS, (g, Edge::Lo)..=(g, Edge::Hi))
+            .map(|r| r.map(|(k, n)| (k.1.clone(), *n)))
+            .collect::<Result<_>>()
+            .unwrap();
+        let all: Vec<_> = (0..3).map(|m| (Edge::Val(m), 1)).collect();
+        assert_eq!(rows, all, "group {g}");
+        let back = snap.range_rev(GROUPS, (g, Edge::Lo)..=(g, Edge::Hi));
+        assert_eq!(back.count(), 3);
+    }
+    let skipped = store.read_stats().filtered_scans - before;
+    assert!((780..=800).contains(&skipped), "{skipped}");
+    // a scan over more than one group asks no filter
+    let two = snap.range(GROUPS, (4, Edge::Lo)..=(5, Edge::Hi));
+    assert_eq!(two.count(), 6);
+    assert_eq!(store.read_stats().filtered_scans - before, skipped);
+    drop(snap);
+
+    // compaction writes the filters of the table it makes
+    store.compact().unwrap();
+    assert_eq!(store.stats().tables, 1);
+    assert_eq!(read(&store, 7), Some(7));
+    assert_eq!(read(&store, 250), None);
+    let snap = store.snapshot();
+    let none = snap.range(GROUPS, (900, Edge::Lo)..=(900, Edge::Hi));
+    assert_eq!(none.count(), 0);
+    drop(snap);
+    drop(store);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn wal_bytes_match_the_files_and_survive_reopen() {
     let dir = tmpdir("wal-bytes");
     let store = open(&dir, DurabilityPolicy::RELAXED).unwrap();
     put(&store, &[(1, Some(10)), (2, Some(20))]);
     put(&store, &[(3, Some(30))]);
-    let len = fs::metadata(dir.join("000001.wal")).unwrap().len();
+    // the frames, which is what a reopen replays: not the segment's header
+    let len = fs::metadata(dir.join("000001.wal")).unwrap().len() - WAL_MAGIC.len() as u64;
     assert_eq!(store.stats().wal_bytes, len);
     drop(store);
     let store = open(&dir, DurabilityPolicy::RELAXED).unwrap();
@@ -1686,9 +1995,11 @@ fn tallies_sum_at_every_level() {
         c.start().unwrap();
         let mut rows = Vec::new();
         while let Some((k, v)) = c.current() {
+            // a small count is a byte
+            assert!(v.is_none_or(|v| v.len() == 1), "{v:?}");
             rows.push((
                 crate::store::codec::decode_all_ordered::<u8>(k).unwrap(),
-                v.map(|v| decode_all::<i64>(v).unwrap()),
+                v.map(|v| Tally::decode_stored(v).unwrap()),
             ));
             c.advance().unwrap();
         }

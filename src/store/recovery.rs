@@ -155,32 +155,23 @@ pub(super) fn replay(
     Ok(out)
 }
 
-/// Apply one checksummed frame: repeated `keyspace u64 | len u64 | body`.
+/// Apply one checksummed frame: repeated `keyspace u64 | len | body`.
 pub(super) fn apply_frame(
     mut payload: &[u8],
     decls: &Map<u64, KeyspaceDecl>,
     skip: &dyn Fn(u64) -> bool,
     trees: &mut Map<u64, Box<dyn Any + Send + Sync>>,
 ) -> Result<(), FrameError> {
-    let bad = |why: &str| FrameError::Decode(why.to_string());
     while !payload.is_empty() {
-        if payload.len() < 16 {
-            return Err(bad("truncated section header"));
-        }
-        let ks = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-        let len = u64::from_le_bytes(payload[8..16].try_into().unwrap());
-        let end = usize::try_from(len)
-            .ok()
-            .and_then(|len| 16usize.checked_add(len))
-            .filter(|&end| end <= payload.len())
-            .ok_or_else(|| bad("truncated section body"))?;
+        let (ks, body, end) =
+            parse_section(payload).map_err(|why| FrameError::Decode(why.to_string()))?;
         if skip(ks) {
             payload = &payload[end..];
             continue;
         }
         let decl = decls.get(&ks).ok_or(FrameError::Unknown(ks))?;
         let mut tree = trees.remove(&ks);
-        let res = (decl.replay)(&mut tree, &payload[16..end]);
+        let res = (decl.replay)(&mut tree, body);
         if let Some(tree) = tree {
             trees.insert(ks, tree);
         }

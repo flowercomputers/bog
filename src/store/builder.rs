@@ -102,6 +102,13 @@ impl StoreBuilder {
         self
     }
 
+    /// Bytes of tables to read in place from mappings of their files; see
+    /// [`StoreOptions::map_size`]. Defaults to 256 MiB.
+    pub fn map_size(mut self, bytes: usize) -> Self {
+        self.opts.map_size = bytes;
+        self
+    }
+
     /// Size the store's memory limits from one number; see
     /// [`StoreOptions::resolved`]. No budget by default.
     pub fn memory_budget(mut self, bytes: usize) -> Self {
@@ -180,6 +187,8 @@ impl StoreBuilder {
             fold: fold_trees::<K, M>,
             fold_into: fold_into::<K, M>,
             add_encoded: M::ADDITIVE.then_some(add_encoded::<M>),
+            group_prefix: K::group_prefix,
+            compressed: false,
             indexes: Vec::new(),
         };
         if let Some(prev) = self.keyspaces.get(&id.raw()) {
@@ -191,6 +200,25 @@ impl StoreBuilder {
             return self;
         }
         self.keyspaces.insert(id.raw(), decl);
+        self
+    }
+
+    /// Compress keyspace `id`, which must already be declared, in the
+    /// tables written from now on: each block with LZ4, where that makes
+    /// it at least an eighth smaller. Tables already written stay as
+    /// they are until compaction rewrites them, and either kind is read
+    /// whatever is asked for here.
+    ///
+    /// This suits a keyspace that is large and seldom read, or whose
+    /// values compress well. A compressed block is decompressed when it
+    /// is read into the cache and cannot be served from a
+    /// [mapping](Self::map_size), so reads that miss the cache cost more
+    /// and the fastest read path is given up.
+    pub fn compressed<K, M: Merge>(mut self, id: KeyspaceId<K, M>) -> Self {
+        self.keyspaces
+            .get_mut(&id.raw())
+            .unwrap_or_else(|| panic!("keyspace {} compressed before it is declared", id.raw()))
+            .compressed = true;
         self
     }
 
@@ -213,7 +241,7 @@ impl StoreBuilder {
             "keyspace {} indexed with other types than declared",
             id.raw()
         );
-        let kind = IndexKind::of::<K, M::Value, I>();
+        let kind = IndexKind::of::<K, M, I>();
         assert!(
             decl.indexes
                 .iter()
@@ -408,10 +436,12 @@ impl StoreBuilder {
         let mut wal_bytes = 0;
         for seg in &m.segments {
             let path = dir.join(seg.file_name());
-            wal_bytes += match seg.sealed {
+            let len = match seg.sealed {
                 Some(len) => len,
                 None => fs::metadata(&path).ctx("reading", &path)?.len(),
             };
+            // frames only: the header is not replayed
+            wal_bytes += len.saturating_sub(WAL_MAGIC.len() as u64);
         }
 
         m.policy = dp;

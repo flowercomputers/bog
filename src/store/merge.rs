@@ -1,7 +1,8 @@
 use std::{borrow::Cow, convert::Infallible};
 
 use crate::dataflow::Delta;
-use crate::store::codec::LayoutHash;
+use crate::store::codec::{Codec, DecodeError, LayoutHash, decode_all};
+use crate::store::varint;
 
 pub enum ValOp<M: Merge> {
     Store(M::Value),
@@ -24,6 +25,24 @@ pub trait Merge: 'static {
     /// that write the same kind keep a keyspace the same way. The
     /// value's own layout is recorded beside it.
     fn kind(l: &mut LayoutHash);
+
+    /// A value as tables keep it: its [`Codec`] encoding, unless the
+    /// merge knows a tighter one for the values it makes.
+    #[doc(hidden)]
+    fn encode_stored(value: &Self::Value, out: &mut Vec<u8>)
+    where
+        Self::Value: Codec,
+    {
+        value.encode(out)
+    }
+    /// The value `stored` is the whole encoding of.
+    #[doc(hidden)]
+    fn decode_stored(stored: &[u8]) -> Result<Self::Value, DecodeError>
+    where
+        Self::Value: Codec,
+    {
+        decode_all(stored)
+    }
 
     /// Optional fast path for determining when a value should automatically be considered deleted
     fn consider_delete(_val: &Self::Value) -> bool {
@@ -65,6 +84,21 @@ impl Merge for Tally {
     }
     fn kind(l: &mut LayoutHash) {
         l.atom("tally");
+    }
+    /// Most counts are one, or small: a varint of the count with its
+    /// sign moved to the low bit, so `1` and `-1` are a byte each.
+    fn encode_stored(value: &Delta, out: &mut Vec<u8>) {
+        varint::put(out, ((value << 1) ^ (value >> 63)) as u64);
+    }
+    fn decode_stored(stored: &[u8]) -> Result<Delta, DecodeError> {
+        let mut at = 0;
+        let n = varint::take(stored, stored.len(), &mut at).ok_or(DecodeError::UnexpectedEof)?;
+        if at != stored.len() {
+            return Err(DecodeError::TrailingBytes {
+                remaining: stored.len() - at,
+            });
+        }
+        Ok((n >> 1) as i64 ^ -((n & 1) as i64))
     }
     #[inline]
     fn merge<'a>(val: &mut Delta, diffs: impl Iterator<Item = Cow<'a, Delta>>) {
@@ -384,5 +418,32 @@ impl<M: Merge> Change<M> {
             }
             (Modify(_), _) => unreachable!("change register into delta register"),
         })
+    }
+}
+
+#[cfg(test)]
+mod stored_tests {
+    use super::*;
+
+    #[test]
+    fn a_tally_is_stored_in_as_few_bytes_as_its_size_needs() {
+        for d in [0, 1, -1, 63, -64, 64, -65, 1 << 40, i64::MAX, i64::MIN] {
+            let mut b = Vec::new();
+            Tally::encode_stored(&d, &mut b);
+            assert_eq!(Tally::decode_stored(&b).unwrap(), d);
+            if (-64..64).contains(&d) {
+                assert_eq!(b.len(), 1, "{d}");
+            }
+            b.push(0);
+            assert!(Tally::decode_stored(&b).is_err(), "trailing bytes");
+        }
+        assert!(Tally::decode_stored(&[]).is_err());
+        assert!(Tally::decode_stored(&[0x80]).is_err());
+
+        // other merges keep their values as the codec writes them
+        let mut b = Vec::new();
+        <Mergeless<i64>>::encode_stored(&1, &mut b);
+        assert_eq!(b.len(), 8);
+        assert_eq!(<Mergeless<i64>>::decode_stored(&b).unwrap(), 1);
     }
 }

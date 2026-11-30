@@ -48,7 +48,8 @@
 
 pub mod store;
 pub use store::{
-    DurabilityPolicy, MemoryStats, ReadStats, Snapshot, Store, StoreBuilder, StoreOptions,
+    DurabilityPolicy, KeyspaceTotals, MemoryStats, ReadStats, RunTotals, Snapshot, Store,
+    StoreBuilder, StoreOptions, TableStats,
     codec::OrderedCodec,
     merge::{Merge, Mergeless, Tally},
 };

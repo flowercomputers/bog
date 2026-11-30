@@ -110,6 +110,8 @@ impl Shared {
             let mut indexing = RunIndexing::start(ks, &self.keyspaces[&ks].indexes);
             let add = self.keyspaces[&ks].add_encoded;
             out.begin_keyspace(ks)?;
+            out.group_by(self.keyspaces[&ks].group_prefix);
+            out.compress(self.keyspaces[&ks].compressed);
             for c in &mut cursors {
                 c.start()?;
             }
@@ -201,6 +203,7 @@ impl Shared {
             let _ = fs::remove_file(t.path());
             self.cache.forget(t.number());
         }
+        self.plan_tiers();
         Ok(())
     }
 }

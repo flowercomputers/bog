@@ -142,6 +142,7 @@ impl Shared {
         }));
         self.wal_bytes.fetch_sub(frozen_wal, Relaxed);
         drop(w);
+        self.plan_tiers();
         for hook in self
             .checkpoint_hooks
             .lock()
@@ -199,6 +200,8 @@ impl Shared {
             let decl = &self.keyspaces[&ks];
             let mut indexing = RunIndexing::start(ks, &decl.indexes);
             table.begin_keyspace(ks)?;
+            table.group_by(decl.group_prefix);
+            table.compress(decl.compressed);
             (decl.write_run)(&trees, &mut |k, v| {
                 indexing.push(k, v, path)?;
                 table.push(k, v)

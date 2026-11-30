@@ -10,10 +10,12 @@ derive = ["dep:bog-derive"]
 [dependencies]
 arc-swap = "1"
 bog-derive = { path = "derive", optional = true }
-crc32fast = "1"
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
+memmap2 = "0.9"
 papaya = "0"
 rapidhash = "4"
 smallvec = "1"
+xorf = { version = "=0.13.0", default-features = false, features = ["binary-fuse"] }
 
 [[test]]
 name = "crash"

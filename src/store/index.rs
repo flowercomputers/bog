@@ -32,7 +32,7 @@ use crate::hash::Map;
 use crate::{
     error::{Error, Result},
     store::Resident,
-    store::codec::{Codec, DecodeError, OrderedCodec, decode_all, decode_all_ordered},
+    store::codec::{Codec, DecodeError, OrderedCodec, decode_all_ordered},
     store::cursor::{Cursor, Source, empty_bounds},
     store::merge::Merge,
     store::table::{BlockCache, Table},
@@ -102,19 +102,20 @@ pub(crate) struct IndexKind {
 }
 
 impl IndexKind {
-    pub fn of<K, V, I>() -> Self
+    pub fn of<K, M, I>() -> Self
     where
         K: OrderedCodec + Send + Sync + 'static,
-        V: Codec + Send + Sync + 'static,
-        I: RunIndex<K, V>,
+        M: Merge,
+        M::Value: Codec + Send + Sync + 'static,
+        I: RunIndex<K, M::Value>,
     {
         IndexKind {
             id: TypeId::of::<I>(),
             name: I::NAME,
-            start: || Box::new(Encoded::<K, V, I>(I::default(), PhantomData)),
+            start: || Box::new(Encoded::<K, M, I>(I::default(), PhantomData)),
             build_tree: |tree| {
                 let tree = tree
-                    .downcast_ref::<Resident<K, V>>()
+                    .downcast_ref::<Resident<K, M::Value>>()
                     .expect("layer tree has the registered type");
                 let mut index = I::default();
                 for (k, v) in tree {
@@ -138,17 +139,18 @@ impl IndexKind {
     }
 }
 
-struct Encoded<K, V, I>(I, PhantomData<fn() -> (K, V)>);
+struct Encoded<K, M, I>(I, PhantomData<fn() -> (K, M)>);
 
-impl<K, V, I> EncodedBuilder for Encoded<K, V, I>
+impl<K, M, I> EncodedBuilder for Encoded<K, M, I>
 where
     K: OrderedCodec + Send + Sync + 'static,
-    V: Codec + Send + Sync + 'static,
-    I: RunIndex<K, V>,
+    M: Merge,
+    M::Value: Codec + Send + Sync + 'static,
+    I: RunIndex<K, M::Value>,
 {
     fn push(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<(), DecodeError> {
         let k = decode_all_ordered::<K>(key)?;
-        let v = value.map(decode_all::<V>).transpose()?;
+        let v = value.map(M::decode_stored).transpose()?;
         self.0.push(&k, v.as_ref());
         Ok(())
     }
@@ -315,7 +317,7 @@ where
                 match table.get(*ks, &probe, cache)? {
                     None => Ok(None),
                     Some((block, range)) => range
-                        .map(|r| decode_all::<M::Value>(&block[r]))
+                        .map(|r| M::decode_stored(&block[r]))
                         .transpose()
                         .map(Some)
                         .map_err(|e| {

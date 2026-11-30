@@ -7,19 +7,39 @@
 //!
 //! ```text
 //! magic "bogsst", format version u16
-//! data block*      entries, restart offsets, then crc32 of both
-//! index frame*     a run index's encoding, then crc32 of it
-//! index            per keyspace: the offset, length and first key of each
-//!                  block; then, optionally, the keyspace, name, offset and
+//! data block*      entries and restart offsets, as they are or compressed,
+//!                  then the checksum of what is stored
+//! index frame*     a run index's encoding, then its checksum
+//! filter*          the keys and groups of a run of blocks, then its checksum
+//! index            per keyspace: its totals, the place, length and
+//!                  separator of each block, and the offset and length of
+//!                  each filter; then the keyspace, name, offset and
 //!                  length of each index frame
-//! footer           index offset u64 | index len u64 | epoch u64 | index crc32 | magic
+//! footer           index offset u64 | index len u64 | epoch u64 | index checksum | magic
 //! ```
+//!
+//! A checksum is a `u32`, the low half of the bytes'
+//! [stable hash](crate::hash::stable). Counts, lengths and offsets in the
+//! index are [varints](crate::store::varint), and a block is placed by the
+//! gap between it and the block before, which is nearly always nothing.
+//!
+//! A block's separator is a key at or below every key in the block and
+//! above every key in the block before: the shortest there is, since the
+//! index is held in memory whole. A keyspace's first block is given its
+//! first key entire, so a read below it never opens the block.
 //!
 //! An entry is `shared | unshared | value | key suffix | value bytes`, the
 //! first three being varints. A key is stored as the bytes it does not
 //! share with the key before it: `shared` counts the bytes it does,
 //! `unshared` the bytes that follow. `value` is the length of the encoded
 //! value shifted left one bit, or `1` for a tombstone, which has no bytes.
+//!
+//! A keyspace may ask for its blocks to be [compressed](TableBuilder::compress)
+//! with LZ4. Each block is then stored as its length and its compressed
+//! bytes, unless that saves less than an eighth of it, and the index says
+//! of each block which way it is stored. A compressed block is always read
+//! through the cache, which holds it as it was before compression: it
+//! cannot be read in place, so a mapping does nothing for it.
 //!
 //! Every [`RESTART_EVERY`]th entry of a block is a restart: it shares
 //! nothing, so its key is whole. A block ends with the offset of each
@@ -28,11 +48,34 @@
 //! Fixed-width integers are little endian.
 //!
 //! Opening a table reads only its footer and index. Data blocks are read on
-//! demand, through a [`BlockCache`] shared by every table in the store for
-//! reads, or straight from disk for compaction. Their checksums are
-//! verified whenever they are read from disk.
+//! demand, one of two ways, and a table can change between them while it
+//! is open:
+//!
+//! - through a [`BlockCache`] shared by every table in the store, or
+//!   straight from disk for compaction: a block is copied out of the file
+//!   and its checksum verified each time;
+//! - from a [mapping](Table::set_mapped) of the file: no copy and no
+//!   cache, the block being the operating system's own page. Its checksum
+//!   is verified the first time the block is touched. This is much the
+//!   faster while the table fits in memory, and the slower once it does
+//!   not, so the store [maps](crate::store::Shared::table_stats) only
+//!   what its options give it room for.
+//!
+//! A read through a mapping cannot report an I/O error: a failing disk
+//! ends the process with a fault instead. And the files must not be
+//! changed underneath an open store, which nothing in bog does.
+//!
+//! Each [`FILTER_BLOCKS`] blocks of a keyspace are followed by a
+//! [filter](crate::store::filter) of the keys in them, and of the groups
+//! those keys belong to where the keyspace's keys group. A point read asks
+//! the filter before it reads the block, and a scan of one group before it
+//! opens the table. Filters are read when first asked and then kept.
+//!
+//! The index also keeps [`RunTotals`] for each keyspace: how many entries
+//! and bytes its run holds, without reading the run.
 
 use std::{
+    cell::Cell,
     collections::VecDeque,
     fs::{File, OpenOptions},
     hash::BuildHasher,
@@ -41,17 +84,23 @@ use std::{
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
 };
 
 use smallvec::SmallVec;
 
-use crate::hash::{Fixed, Map};
+use crate::hash::{Fixed, Map, checksum};
 use crate::{
     error::{Error, IoContext, Result},
-    store::{index::TableIndexes, manifest::FORMAT, options::ReadStats},
+    store::{
+        filter::{Filter, group_hash, key_hash},
+        index::TableIndexes,
+        manifest::FORMAT,
+        options::{ReadStats, RunTotals},
+        varint,
+    },
 };
 
 /// Opens and closes a table: a name and the [format](FORMAT) version.
@@ -70,33 +119,9 @@ const FOOTER: usize = 8 + 8 + 8 + 4 + 8;
 pub(crate) const DEFAULT_BLOCK_SIZE: usize = 4096;
 /// Entries between restarts: the most a point read walks in a block.
 const RESTART_EVERY: usize = 16;
-
-fn put_varint(out: &mut Vec<u8>, mut n: u64) {
-    while n >= 0x80 {
-        out.push(n as u8 | 0x80);
-        n >>= 7;
-    }
-    out.push(n as u8);
-}
-
-/// The varint at `*at` in `b[..end]`, moving `at` past it.
-#[inline]
-fn take_varint(b: &[u8], end: usize, at: &mut usize) -> Option<u64> {
-    let mut n = 0u64;
-    let mut shift = 0;
-    loop {
-        if *at >= end || shift > 63 {
-            return None;
-        }
-        let byte = b[*at];
-        *at += 1;
-        n |= ((byte & 0x7f) as u64) << shift;
-        if byte < 0x80 {
-            return Some(n);
-        }
-        shift += 7;
-    }
-}
+/// Blocks to a filter. Building one holds a hash for every key in this
+/// many blocks and no more, however large the table.
+pub(crate) const FILTER_BLOCKS: usize = 1024;
 
 fn shared_prefix(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
@@ -104,9 +129,85 @@ fn shared_prefix(a: &[u8], b: &[u8]) -> usize {
 
 struct BlockHandle {
     offset: u64,
-    /// Including the trailing crc.
+    /// The length, including the trailing checksum, and [`PACKED`].
+    bits: u32,
+    /// Which of the table's blocks this is, counting from none.
+    nth: u32,
+    /// At or below every key in the block, above every key before it.
+    sep: Box<[u8]>,
+}
+
+/// Set in a handle's `bits` if the block is stored compressed.
+const PACKED: u32 = 1 << 31;
+
+impl BlockHandle {
+    /// Bytes in the file, including the trailing checksum.
+    fn len(&self) -> u32 {
+        self.bits & !PACKED
+    }
+
+    fn packed(&self) -> bool {
+        self.bits & PACKED != 0
+    }
+}
+
+/// Compress `block` into `out`, behind its length. False if that saves
+/// less than an eighth of it, when `out` is not to be used.
+fn pack(block: &[u8], out: &mut Vec<u8>) -> bool {
+    out.clear();
+    varint::put(out, block.len() as u64);
+    let head = out.len();
+    out.resize(
+        head + lz4_flex::block::get_maximum_output_size(block.len()),
+        0,
+    );
+    match lz4_flex::block::compress_into(block, &mut out[head..]) {
+        Ok(n) => {
+            out.truncate(head + n);
+            out.len() <= block.len() - block.len() / 8
+        }
+        Err(_) => false,
+    }
+}
+
+/// The block that [`pack`] stored as `stored`; `None` if it is not one.
+fn unpack(stored: &[u8]) -> Option<Vec<u8>> {
+    let mut at = 0;
+    let len: usize = varint::take(stored, stored.len(), &mut at)?
+        .try_into()
+        .ok()?;
+    // LZ4 cannot make a block more than 255 times smaller, so a length
+    // past that is damage, not something to allocate
+    if len > (stored.len() - at).saturating_mul(255) {
+        return None;
+    }
+    let mut out = vec![0u8; len];
+    let n = lz4_flex::block::decompress_into(&stored[at..], &mut out).ok()?;
+    (n == len).then_some(out)
+}
+
+/// One keyspace's part of a table.
+#[derive(Default)]
+struct Run {
+    totals: RunTotals,
+    blocks: Vec<BlockHandle>,
+    /// One for each [`FILTER_BLOCKS`] blocks, in order.
+    filters: Vec<FilterSlot>,
+}
+
+/// Where a filter is in the file and, once it has been asked, the filter.
+#[derive(Default)]
+struct FilterSlot {
+    offset: u64,
+    /// Including the trailing checksum; zero if none could be built.
     len: u32,
-    first_key: Box<[u8]>,
+    loaded: OnceLock<Filter>,
+}
+
+/// The shortest key above `below` and at or below `key`, given that
+/// `below < key`: `key` as far as the first byte that tells them apart.
+fn separator<'a>(below: &[u8], key: &'a [u8]) -> &'a [u8] {
+    &key[..(shared_prefix(below, key) + 1).min(key.len())]
 }
 
 /// Writes a table. Keyspaces must be begun in ascending id order and keys
@@ -116,10 +217,25 @@ pub(crate) struct TableBuilder {
     out: BufWriter<File>,
     block_size: usize,
     offset: u64,
-    index: Vec<(u64, Vec<BlockHandle>)>,
+    index: Vec<(u64, Run)>,
     frames: Vec<(u64, String, u64, u32)>,
     block: Vec<u8>,
-    block_first: Option<Vec<u8>>,
+    /// Whether the open keyspace's blocks are compressed, and room to
+    /// compress one in.
+    compress: bool,
+    packed: Vec<u8>,
+    /// The open block's separator, once it has an entry.
+    block_sep: Option<Vec<u8>>,
+    /// Whether the keyspace has a block before the open one.
+    follows: bool,
+    /// Blocks cut so far.
+    blocks: u32,
+    /// The hashes of the keys, and groups, pushed since the last filter.
+    hashes: Vec<u64>,
+    /// How many bytes of a key name its group, in the open keyspace.
+    group_prefix: fn(&[u8]) -> Option<usize>,
+    /// The group of the key last pushed, if it had one.
+    group: Option<Vec<u8>>,
     /// Where each restart of the open block begins.
     restarts: Vec<u32>,
     /// Entries since the last restart.
@@ -147,7 +263,14 @@ impl TableBuilder {
             index: Vec::new(),
             frames: Vec::new(),
             block: Vec::with_capacity(block_size * 2),
-            block_first: None,
+            compress: false,
+            packed: Vec::new(),
+            block_sep: None,
+            follows: false,
+            blocks: 0,
+            hashes: Vec::new(),
+            group_prefix: |_| None,
+            group: None,
             restarts: Vec::new(),
             since_restart: 0,
             last_key: Vec::new(),
@@ -156,18 +279,53 @@ impl TableBuilder {
 
     pub fn begin_keyspace(&mut self, ks: u64) -> Result<()> {
         self.cut_block()?;
+        self.cut_filter()?;
+        self.group_prefix = |_| None;
+        self.compress = false;
         if let Some((prev, _)) = self.index.last() {
             assert!(*prev < ks, "keyspaces out of order");
         }
-        self.index.push((ks, Vec::new()));
+        self.index.push((ks, Run::default()));
+        self.follows = false;
         Ok(())
+    }
+
+    /// Say how the keyspace just begun groups its keys: how many bytes
+    /// at the front of an encoded key name its group, if any do.
+    pub fn group_by(&mut self, prefix: fn(&[u8]) -> Option<usize>) {
+        self.group_prefix = prefix;
+    }
+
+    /// Compress the blocks of the keyspace just begun, those that are the
+    /// smaller for it.
+    pub fn compress(&mut self, compress: bool) {
+        self.compress = compress;
     }
 
     /// Add a row: its encoded key and value, or `None` for a tombstone.
     pub fn push(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
-        assert!(!self.index.is_empty(), "push before begin_keyspace");
-        if self.block_first.is_none() {
-            self.block_first = Some(key.to_vec());
+        let (_, run) = self.index.last_mut().expect("push before begin_keyspace");
+        run.totals.entries += 1;
+        run.totals.key_bytes += key.len() as u64;
+        match value {
+            Some(v) => run.totals.value_bytes += v.len() as u64,
+            None => run.totals.tombstones += 1,
+        }
+        self.hashes.push(key_hash(key));
+        // keys of a group are together and all start with its prefix, so
+        // a key that does not start with the last prefix opens a group
+        if !(self.group.as_deref()).is_some_and(|g| key.starts_with(g)) {
+            self.group = (self.group_prefix)(key).map(|n| key[..n].to_vec());
+            if let Some(group) = &self.group {
+                self.hashes.push(group_hash(group));
+            }
+        }
+        if self.block_sep.is_none() {
+            // `last_key` is still the last key of the block before
+            self.block_sep = Some(match self.follows {
+                true => separator(&self.last_key, key).to_vec(),
+                false => key.to_vec(),
+            });
         }
         let shared = if self.restarts.is_empty() || self.since_restart == RESTART_EVERY {
             self.restarts.push(self.block.len() as u32);
@@ -177,9 +335,9 @@ impl TableBuilder {
             shared_prefix(&self.last_key, key)
         };
         self.since_restart += 1;
-        put_varint(&mut self.block, shared as u64);
-        put_varint(&mut self.block, (key.len() - shared) as u64);
-        put_varint(&mut self.block, value.map_or(1, |v| (v.len() as u64) << 1));
+        varint::put(&mut self.block, shared as u64);
+        varint::put(&mut self.block, (key.len() - shared) as u64);
+        varint::put(&mut self.block, value.map_or(1, |v| (v.len() as u64) << 1));
         self.block.extend_from_slice(&key[shared..]);
         if let Some(value) = value {
             self.block.extend_from_slice(value);
@@ -198,7 +356,7 @@ impl TableBuilder {
         self.cut_block()?;
         self.out.write_all(frame).ctx("writing table", &self.path)?;
         self.out
-            .write_all(&crc32fast::hash(frame).to_le_bytes())
+            .write_all(&checksum(frame).to_le_bytes())
             .ctx("writing table", &self.path)?;
         let len = frame.len() as u32 + 4;
         self.frames.push((ks, name.to_string(), self.offset, len));
@@ -207,9 +365,10 @@ impl TableBuilder {
     }
 
     fn cut_block(&mut self) -> Result<()> {
-        let Some(first_key) = self.block_first.take() else {
+        let Some(sep) = self.block_sep.take() else {
             return Ok(());
         };
+        self.follows = true;
         for at in &self.restarts {
             self.block.extend(at.to_le_bytes());
         }
@@ -217,23 +376,58 @@ impl TableBuilder {
             .extend((self.restarts.len() as u32).to_le_bytes());
         self.restarts.clear();
         self.since_restart = 0;
-        self.block
-            .extend(crc32fast::hash(&self.block).to_le_bytes());
+        let packed = self.compress && pack(&self.block, &mut self.packed);
+        let stored = if packed { &self.packed } else { &self.block };
         self.out
-            .write_all(&self.block)
+            .write_all(stored)
+            .and_then(|_| self.out.write_all(&checksum(stored).to_le_bytes()))
             .ctx("writing table", &self.path)?;
-        let len = self.block.len() as u32;
-        self.index
+        let len = stored.len() as u32 + 4;
+        assert!(len < PACKED, "a block of 2 GiB");
+        let (_, run) = self
+            .index
             .last_mut()
-            .expect("a block belongs to a keyspace")
-            .1
-            .push(BlockHandle {
-                offset: self.offset,
-                len,
-                first_key: first_key.into(),
-            });
+            .expect("a block belongs to a keyspace");
+        run.totals.block_bytes += len as u64;
+        run.blocks.push(BlockHandle {
+            offset: self.offset,
+            bits: len | if packed { PACKED } else { 0 },
+            nth: self.blocks,
+            sep: sep.into(),
+        });
+        self.blocks += 1;
         self.offset += len as u64;
         self.block.clear();
+        let (_, run) = self.index.last().expect("a block belongs to a keyspace");
+        if run.blocks.len() % FILTER_BLOCKS == 0 {
+            self.cut_filter()?;
+        }
+        Ok(())
+    }
+
+    /// Write the filter of the blocks cut since the last one.
+    fn cut_filter(&mut self) -> Result<()> {
+        if self.hashes.is_empty() {
+            return Ok(());
+        }
+        let mut slot = FilterSlot::default();
+        if let Some(filter) = Filter::build(&mut self.hashes) {
+            let mut bytes = Vec::with_capacity(filter.bytes());
+            filter.encode(&mut bytes);
+            bytes.extend(checksum(&bytes).to_le_bytes());
+            self.out
+                .write_all(&bytes)
+                .ctx("writing table", &self.path)?;
+            slot.offset = self.offset;
+            slot.len = bytes.len() as u32;
+            self.offset += bytes.len() as u64;
+        }
+        let (_, run) = self.index.last_mut().expect("keys belong to a keyspace");
+        run.filters.push(slot);
+        self.hashes.clear();
+        // the next filter holds the group of its first key, whether or
+        // not the group began before it
+        self.group = None;
         Ok(())
     }
 
@@ -241,34 +435,49 @@ impl TableBuilder {
     /// the table covers.
     pub fn finish(mut self, epoch: u64) -> Result<()> {
         self.cut_block()?;
+        self.cut_filter()?;
         let mut index = Vec::new();
-        let keyspaces: Vec<_> = self.index.iter().filter(|(_, b)| !b.is_empty()).collect();
-        index.extend((keyspaces.len() as u32).to_le_bytes());
-        for (ks, blocks) in keyspaces {
+        let keyspaces: Vec<_> = self
+            .index
+            .iter()
+            .filter(|(_, run)| !run.blocks.is_empty())
+            .collect();
+        varint::put(&mut index, keyspaces.len() as u64);
+        // each block is placed by how far it starts past the one before
+        let mut end = 0;
+        for (ks, run) in keyspaces {
             index.extend(ks.to_le_bytes());
-            index.extend((blocks.len() as u32).to_le_bytes());
-            for b in blocks {
-                index.extend(b.offset.to_le_bytes());
-                index.extend(b.len.to_le_bytes());
-                index.extend((b.first_key.len() as u32).to_le_bytes());
-                index.extend(&b.first_key);
+            let t = &run.totals;
+            for n in [t.entries, t.tombstones, t.key_bytes, t.value_bytes] {
+                varint::put(&mut index, n);
+            }
+            varint::put(&mut index, run.blocks.len() as u64);
+            for b in &run.blocks {
+                varint::put(&mut index, b.offset - end);
+                varint::put(&mut index, (b.len() as u64) << 1 | b.packed() as u64);
+                varint::put(&mut index, b.sep.len() as u64);
+                index.extend(&b.sep);
+                end = b.offset + b.len() as u64;
+            }
+            varint::put(&mut index, run.filters.len() as u64);
+            for f in &run.filters {
+                varint::put(&mut index, f.offset);
+                varint::put(&mut index, f.len as u64);
             }
         }
-        if !self.frames.is_empty() {
-            index.extend((self.frames.len() as u32).to_le_bytes());
-            for (ks, name, offset, len) in &self.frames {
-                index.extend(ks.to_le_bytes());
-                index.extend((name.len() as u32).to_le_bytes());
-                index.extend(name.as_bytes());
-                index.extend(offset.to_le_bytes());
-                index.extend(len.to_le_bytes());
-            }
+        varint::put(&mut index, self.frames.len() as u64);
+        for (ks, name, offset, len) in &self.frames {
+            index.extend(ks.to_le_bytes());
+            varint::put(&mut index, name.len() as u64);
+            index.extend(name.as_bytes());
+            varint::put(&mut index, *offset);
+            varint::put(&mut index, *len as u64);
         }
         let mut footer = Vec::with_capacity(FOOTER);
         footer.extend(self.offset.to_le_bytes());
         footer.extend((index.len() as u64).to_le_bytes());
         footer.extend(epoch.to_le_bytes());
-        footer.extend(crc32fast::hash(&index).to_le_bytes());
+        footer.extend(checksum(&index).to_le_bytes());
         footer.extend(MAGIC);
 
         let path = self.path;
@@ -292,14 +501,55 @@ pub(crate) struct Table {
     /// Bytes on disk.
     size: u64,
     epoch: u64,
-    index: Map<u64, Vec<BlockHandle>>,
-    /// Run index frames: (keyspace, name) to offset and length with crc.
+    index: Map<u64, Run>,
+    /// Run index frames: (keyspace, name) to offset and length with checksum.
     frames: Map<(u64, String), (u64, u32)>,
     /// Run indexes loaded so far.
     indexes: TableIndexes,
+    /// Data blocks, over every keyspace.
+    blocks: u32,
+    /// Bytes of the blocks stored as they are, which a mapping can serve.
+    plain_bytes: u64,
+    /// The file mapped, from the first time the table is served that way
+    /// until it is dropped.
+    map: OnceLock<Mapping>,
+    /// Whether reads go to the mapping.
+    mapped: AtomicBool,
+    /// Blocks read since [`take_reads`](Self::take_reads), near enough.
+    reads: AtomicU64,
+    /// Reads so far, the older counting for less: an `f64`'s bits, kept
+    /// by the store's [plan](crate::store::tier).
+    heat: AtomicU64,
 }
 
-/// A little-endian cursor over the index bytes.
+struct Mapping {
+    map: memmap2::Mmap,
+    /// A bit per block: its checksum has been verified.
+    checked: Box<[AtomicU64]>,
+}
+
+/// One in this many block reads is counted, as this many: a table's
+/// count is one word that every reader would otherwise write.
+const READ_SAMPLE: u32 = 32;
+
+/// A block's entries: a copy of them, or the table's mapping.
+pub(crate) enum Block<'a> {
+    Owned(Arc<[u8]>),
+    Mapped(&'a [u8]),
+}
+
+impl std::ops::Deref for Block<'_> {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            Block::Owned(b) => b,
+            Block::Mapped(b) => b,
+        }
+    }
+}
+
+/// A cursor over the index bytes.
 struct Reader<'a> {
     b: &'a [u8],
     at: usize,
@@ -312,8 +562,11 @@ impl Reader<'_> {
         self.at = end;
         Some(s)
     }
-    fn u32(&mut self) -> Option<u32> {
-        Some(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    fn var(&mut self) -> Option<u64> {
+        varint::take(self.b, self.b.len(), &mut self.at)
+    }
+    fn len(&mut self) -> Option<usize> {
+        self.var()?.try_into().ok()
     }
     fn u64(&mut self) -> Option<u64> {
         Some(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
@@ -352,9 +605,9 @@ fn entry_at(block: &[u8], end: usize, at: usize) -> Result<Option<Entry>, usize>
         return Ok(None);
     }
     let mut p = at;
-    let shared = take_varint(block, end, &mut p).ok_or(at)? as usize;
-    let unshared = take_varint(block, end, &mut p).ok_or(at)? as usize;
-    let value = take_varint(block, end, &mut p).ok_or(at)?;
+    let shared = varint::take(block, end, &mut p).ok_or(at)? as usize;
+    let unshared = varint::take(block, end, &mut p).ok_or(at)? as usize;
+    let value = varint::take(block, end, &mut p).ok_or(at)?;
     let key_end = p.checked_add(unshared).filter(|&e| e <= end).ok_or(p)?;
     let (value, next) = if value & 1 == 1 {
         (None, key_end)
@@ -444,58 +697,107 @@ impl Table {
         let mut raw = vec![0u8; index_len as usize];
         file.read_exact_at(&mut raw, index_at)
             .ctx("reading table", path)?;
-        if crc32fast::hash(&raw) != crc {
+        if checksum(&raw) != crc {
             return Err(corrupt(index_at, "index checksum mismatch"));
         }
         let truncated = || corrupt(index_at, "index truncated");
+        // a region of the file before the index, as an offset and length
+        let region = |offset: u64, len: u64| {
+            let end = offset.checked_add(len).filter(|&end| end <= index_at)?;
+            let len = u32::try_from(len).ok().filter(|&len| len >= 4)?;
+            (offset >= MAGIC.len() as u64).then_some((end, len))
+        };
         let mut r = Reader { b: &raw, at: 0 };
         let mut index = Map::default();
-        for _ in 0..r.u32().ok_or_else(truncated)? {
+        let mut end = 0u64;
+        let mut nth = 0u32;
+        let mut plain_bytes = 0u64;
+        for _ in 0..r.var().ok_or_else(truncated)? {
             let ks = r.u64().ok_or_else(truncated)?;
-            let n = r.u32().ok_or_else(truncated)?;
-            let mut blocks: Vec<BlockHandle> = Vec::with_capacity(n as usize);
+            let mut var = || r.var().ok_or_else(truncated);
+            let mut totals = RunTotals {
+                entries: var()?,
+                tombstones: var()?,
+                key_bytes: var()?,
+                value_bytes: var()?,
+                block_bytes: 0,
+            };
+            let n = r.len().ok_or_else(truncated)?;
+            // every block takes at least three bytes of index
+            let mut blocks: Vec<BlockHandle> = Vec::with_capacity(n.min(raw.len() / 3));
             for _ in 0..n {
-                let offset = r.u64().ok_or_else(truncated)?;
-                let len = r.u32().ok_or_else(truncated)?;
-                let key_len = r.u32().ok_or_else(truncated)? as usize;
-                let first_key: Box<[u8]> = r.take(key_len).ok_or_else(truncated)?.into();
-                if offset
-                    .checked_add(len as u64)
-                    .is_none_or(|end| end > index_at)
-                    || len < 4
-                {
+                let gap = r.var().ok_or_else(truncated)?;
+                let len = r.var().ok_or_else(truncated)?;
+                let (len, packed) = (len >> 1, len & 1 == 1);
+                let sep_len = r.len().ok_or_else(truncated)?;
+                let sep: Box<[u8]> = r.take(sep_len).ok_or_else(truncated)?.into();
+                let offset = end.checked_add(gap);
+                let place = offset.and_then(|o| Some((o, region(o, len)?)));
+                let Some((offset, (next, len))) = place.filter(|(_, (_, len))| *len < PACKED)
+                else {
                     return Err(corrupt(index_at, "block outside the data region"));
-                }
-                if blocks.last().is_some_and(|b| b.first_key >= first_key) {
+                };
+                if blocks.last().is_some_and(|b| b.sep >= sep) {
                     return Err(corrupt(index_at, "blocks out of order"));
+                }
+                totals.block_bytes += len as u64;
+                if !packed {
+                    plain_bytes += len as u64;
                 }
                 blocks.push(BlockHandle {
                     offset,
+                    bits: len | if packed { PACKED } else { 0 },
+                    nth,
+                    sep,
+                });
+                nth = nth
+                    .checked_add(1)
+                    .ok_or_else(|| corrupt(index_at, "too many blocks"))?;
+                end = next;
+            }
+            let n = r.len().ok_or_else(truncated)?;
+            if n != blocks.len().div_ceil(FILTER_BLOCKS) {
+                return Err(corrupt(index_at, "filters do not match the blocks"));
+            }
+            let mut filters = Vec::with_capacity(n);
+            for _ in 0..n {
+                let offset = r.var().ok_or_else(truncated)?;
+                let len = r.var().ok_or_else(truncated)?;
+                let len = match len {
+                    0 => 0,
+                    _ => match region(offset, len) {
+                        Some((_, len)) => len,
+                        None => return Err(corrupt(index_at, "filter outside the data region")),
+                    },
+                };
+                filters.push(FilterSlot {
+                    offset,
                     len,
-                    first_key,
+                    loaded: OnceLock::new(),
                 });
             }
-            index.insert(ks, blocks);
+            index.insert(
+                ks,
+                Run {
+                    totals,
+                    blocks,
+                    filters,
+                },
+            );
         }
         let mut frames = Map::default();
-        if r.at != raw.len() {
-            for _ in 0..r.u32().ok_or_else(truncated)? {
-                let ks = r.u64().ok_or_else(truncated)?;
-                let name_len = r.u32().ok_or_else(truncated)? as usize;
-                let name = r.take(name_len).ok_or_else(truncated)?;
-                let name = String::from_utf8(name.to_vec())
-                    .map_err(|_| corrupt(index_at, "index frame name is not utf-8"))?;
-                let offset = r.u64().ok_or_else(truncated)?;
-                let len = r.u32().ok_or_else(truncated)?;
-                if offset
-                    .checked_add(len as u64)
-                    .is_none_or(|end| end > index_at)
-                    || len < 4
-                {
-                    return Err(corrupt(index_at, "index frame outside the data region"));
-                }
-                frames.insert((ks, name), (offset, len));
-            }
+        for _ in 0..r.var().ok_or_else(truncated)? {
+            let ks = r.u64().ok_or_else(truncated)?;
+            let name_len = r.len().ok_or_else(truncated)?;
+            let name = r.take(name_len).ok_or_else(truncated)?;
+            let name = String::from_utf8(name.to_vec())
+                .map_err(|_| corrupt(index_at, "index frame name is not utf-8"))?;
+            let offset = r.var().ok_or_else(truncated)?;
+            let len = r.var().ok_or_else(truncated)?;
+            let Some((_, len)) = region(offset, len) else {
+                return Err(corrupt(index_at, "index frame outside the data region"));
+            };
+            frames.insert((ks, name), (offset, len));
         }
         if r.at != raw.len() {
             return Err(corrupt(index_at, "trailing bytes in index"));
@@ -510,7 +812,82 @@ impl Table {
             index,
             frames,
             indexes: TableIndexes::default(),
+            blocks: nth,
+            plain_bytes,
+            map: OnceLock::new(),
+            mapped: AtomicBool::new(false),
+            reads: AtomicU64::new(0),
+            heat: AtomicU64::new(0f64.to_bits()),
         })
+    }
+
+    /// Whether reads are served from a mapping of the file.
+    pub fn is_mapped(&self) -> bool {
+        self.mapped.load(Relaxed)
+    }
+
+    /// Serve reads from a mapping of the file, or stop. Readers holding
+    /// blocks of the mapping keep them either way: it lasts as long as
+    /// the table. Stopping gives the mapping's pages back.
+    pub fn set_mapped(&self, mapped: bool) -> Result<()> {
+        if mapped {
+            if self.map.get().is_none() {
+                // SAFETY: a table file is written once, before it is opened
+                // here, and from then on only read and unlinked, neither of
+                // which changes the bytes mapped.
+                let map =
+                    unsafe { memmap2::Mmap::map(&self.file) }.ctx("mapping table", &self.path)?;
+                if map.len() as u64 != self.size {
+                    return Err(self.corrupt(0, "table changed size while open"));
+                }
+                let words = (self.blocks as usize).div_ceil(64);
+                let checked = (0..words).map(|_| AtomicU64::new(0)).collect();
+                // a racing caller mapped it first: one mapping is enough
+                let _ = self.map.set(Mapping { map, checked });
+            }
+            self.mapped.store(true, Relaxed);
+        } else if self.mapped.swap(false, Relaxed)
+            && let Some(m) = self.map.get()
+        {
+            // SAFETY: the mapping is of a file and read-only, so a page
+            // given back is read from the file again if it is touched.
+            // Failing to give pages back loses nothing.
+            let _ = unsafe { m.map.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+        }
+        Ok(())
+    }
+
+    /// Blocks read since this was last asked, to within the sampling.
+    pub fn take_reads(&self) -> u64 {
+        self.reads.swap(0, Relaxed)
+    }
+
+    /// Blocks read since [`take_reads`](Self::take_reads) was last called.
+    pub fn peek_reads(&self) -> u64 {
+        self.reads.load(Relaxed)
+    }
+
+    pub fn heat(&self) -> f64 {
+        f64::from_bits(self.heat.load(Relaxed))
+    }
+
+    pub fn set_heat(&self, heat: f64) {
+        self.heat.store(heat.to_bits(), Relaxed);
+    }
+
+    #[inline]
+    fn count_read(&self) {
+        thread_local! {
+            static TICK: Cell<u32> = const { Cell::new(0) };
+        }
+        let due = TICK.with(|t| {
+            let n = t.get().wrapping_add(1);
+            t.set(n);
+            n % READ_SAMPLE == 0
+        });
+        if due {
+            self.reads.fetch_add(READ_SAMPLE as u64, Relaxed);
+        }
     }
 
     /// The run indexes loaded so far.
@@ -529,7 +906,7 @@ impl Table {
             .read_exact_at(&mut buf, offset)
             .ctx("reading table", &self.path)?;
         let (frame, crc) = buf.split_at(buf.len() - 4);
-        if crc32fast::hash(frame) != u32::from_le_bytes(crc.try_into().unwrap()) {
+        if checksum(frame) != u32::from_le_bytes(crc.try_into().unwrap()) {
             return Err(self.corrupt(offset, "index frame checksum mismatch"));
         }
         buf.truncate(buf.len() - 4);
@@ -553,19 +930,95 @@ impl Table {
         self.size
     }
 
+    /// Bytes of the blocks stored as they are: what a mapping of the
+    /// table would serve, the rest being compressed.
+    pub fn plain_bytes(&self) -> u64 {
+        self.plain_bytes
+    }
+
     /// Estimated bytes the in-memory index holds.
     pub fn index_bytes(&self) -> usize {
         self.index
             .values()
-            .flatten()
-            .map(|b| size_of::<BlockHandle>() + b.first_key.len())
+            .flat_map(|run| &run.blocks)
+            .map(|b| size_of::<BlockHandle>() + b.sep.len())
             .sum()
+    }
+
+    /// Estimated bytes of the filters read so far.
+    pub fn filter_bytes(&self) -> usize {
+        let slots = self.index.values().flat_map(|run| &run.filters);
+        slots
+            .filter_map(|f| f.loaded.get())
+            .map(Filter::bytes)
+            .sum()
+    }
+
+    /// The filter over block `block` of `run`, read now if it has not
+    /// been. `None` if the table has none for it.
+    fn filter<'a>(&self, run: &'a Run, block: usize) -> Result<Option<&'a Filter>> {
+        let Some(slot) = run.filters.get(block / FILTER_BLOCKS) else {
+            return Ok(None);
+        };
+        if slot.len == 0 {
+            return Ok(None);
+        }
+        if let Some(filter) = slot.loaded.get() {
+            return Ok(Some(filter));
+        }
+        let mut buf = vec![0u8; slot.len as usize];
+        self.file
+            .read_exact_at(&mut buf, slot.offset)
+            .ctx("reading table", &self.path)?;
+        let (bytes, sum) = buf.split_at(buf.len() - 4);
+        if checksum(bytes) != u32::from_le_bytes(sum.try_into().unwrap()) {
+            return Err(self.corrupt(slot.offset, "filter checksum mismatch"));
+        }
+        let filter = Filter::decode(bytes)
+            .ok_or_else(|| self.corrupt(slot.offset, "filter makes no sense"))?;
+        // a racing reader read it too: either copy will do
+        Ok(Some(slot.loaded.get_or_init(|| filter)))
+    }
+
+    /// Whether keyspace `ks` may hold rows of the group `prefix` names,
+    /// all of whose keys lie from `lo` to `hi`. False only if it holds
+    /// none. A filter that cannot be read is no reason to skip the
+    /// table: the scan will meet whatever is wrong with the file.
+    pub fn may_hold_group(&self, ks: u64, prefix: &[u8], lo: &[u8], hi: &[u8]) -> bool {
+        let Some(run) = self.index.get(&ks) else {
+            return false;
+        };
+        let block_of = |key: &[u8]| {
+            run.blocks
+                .partition_point(|b| &*b.sep <= key)
+                .checked_sub(1)
+        };
+        let Some(last) = block_of(hi) else {
+            return false;
+        };
+        let first = block_of(lo).unwrap_or(0);
+        let hash = group_hash(prefix);
+        (first / FILTER_BLOCKS..=last / FILTER_BLOCKS).any(|f| {
+            match self.filter(run, f * FILTER_BLOCKS) {
+                Ok(Some(filter)) => filter.may_hold(hash),
+                _ => true,
+            }
+        })
+    }
+
+    /// What keyspace `ks`'s run in this table holds; nothing, if it has
+    /// none.
+    pub fn totals(&self, ks: u64) -> RunTotals {
+        self.index
+            .get(&ks)
+            .map(|run| run.totals)
+            .unwrap_or_default()
     }
 
     /// Data blocks in keyspace `ks`.
     #[cfg(test)]
     pub fn blocks(&self, ks: u64) -> usize {
-        self.index.get(&ks).map_or(0, Vec::len)
+        self.index.get(&ks).map_or(0, |run| run.blocks.len())
     }
 
     pub fn keyspaces(&self) -> impl Iterator<Item = u64> + '_ {
@@ -585,16 +1038,23 @@ impl Table {
         ks: u64,
         key: &[u8],
         cache: &BlockCache,
-    ) -> Result<Option<(Arc<[u8]>, Option<Range<usize>>)>> {
-        let Some(blocks) = self.index.get(&ks) else {
+    ) -> Result<Option<(Block<'_>, Option<Range<usize>>)>> {
+        let Some(run) = self.index.get(&ks) else {
             return Ok(None);
         };
-        // the last block starting at or before the key is the only one
-        // that can hold it
-        let i = blocks.partition_point(|b| &*b.first_key <= key);
+        let blocks = &run.blocks;
+        // the last block whose separator is at or before the key is the
+        // only one that can hold it
+        let i = blocks.partition_point(|b| &*b.sep <= key);
         let Some(handle) = i.checked_sub(1).map(|i| &blocks[i]) else {
             return Ok(None);
         };
+        if let Some(filter) = self.filter(run, i - 1)?
+            && !filter.may_hold(key_hash(key))
+        {
+            cache.counters().filtered.fetch_add(1, Relaxed);
+            return Ok(None);
+        }
         let block = self.block(handle, Some(cache))?;
         let bad = |o| self.bad_entry(handle, o);
         let (end, restarts) = block_layout(&block).map_err(bad)?;
@@ -626,24 +1086,57 @@ impl Table {
         self.corrupt(handle.offset + at as u64, "entry runs past its block")
     }
 
-    /// A block's entries, from the cache if one is given, else from disk.
-    fn block(&self, handle: &BlockHandle, cache: Option<&BlockCache>) -> Result<Arc<[u8]>> {
+    /// A block's entries: from the mapping if the table is served that
+    /// way and the block is stored as it is, else from the cache if one
+    /// is given, else from disk.
+    fn block(&self, handle: &BlockHandle, cache: Option<&BlockCache>) -> Result<Block<'_>> {
+        self.count_read();
+        let len = handle.len() as usize;
+        let sound = |entries: &[u8], sum: &[u8]| {
+            if checksum(entries) != u32::from_le_bytes(sum.try_into().unwrap()) {
+                return Err(self.corrupt(handle.offset, "block checksum mismatch"));
+            }
+            Ok(())
+        };
+        if !handle.packed()
+            && self.is_mapped()
+            && let Some(m) = self.map.get()
+        {
+            let at = handle.offset as usize;
+            let (entries, sum) = m.map[at..at + len].split_at(len - 4);
+            // checked once: after that the page is the kernel's to keep
+            // or to read again, as any file's is
+            let (word, bit) = (&m.checked[handle.nth as usize / 64], 1 << (handle.nth % 64));
+            if word.load(Relaxed) & bit == 0 {
+                sound(entries, sum)?;
+                word.fetch_or(bit, Relaxed);
+            }
+            if let Some(cache) = cache {
+                cache.counters().mapped.fetch_add(1, Relaxed);
+            }
+            return Ok(Block::Mapped(entries));
+        }
         let read = || {
-            let mut buf = vec![0u8; handle.len as usize];
+            let mut buf = vec![0u8; len];
             self.file
                 .read_exact_at(&mut buf, handle.offset)
                 .ctx("reading table", &self.path)?;
-            let (entries, crc) = buf.split_at(buf.len() - 4);
-            if crc32fast::hash(entries) != u32::from_le_bytes(crc.try_into().unwrap()) {
-                return Err(self.corrupt(handle.offset, "block checksum mismatch"));
+            let (stored, sum) = buf.split_at(len - 4);
+            sound(stored, sum)?;
+            if handle.packed() {
+                let Some(entries) = unpack(stored) else {
+                    return Err(self.corrupt(handle.offset, "block does not decompress"));
+                };
+                return Ok(entries.into());
             }
-            buf.truncate(buf.len() - 4);
+            buf.truncate(len - 4);
             Ok(buf.into())
         };
         match cache {
             Some(cache) => cache.get_or_load((self.number, handle.offset), read),
             None => read(),
         }
+        .map(Block::Owned)
     }
 
     /// A cursor over keyspace `ks`, before its first entry. With no cache,
@@ -651,7 +1144,8 @@ impl Table {
     pub fn cursor<'a>(&'a self, ks: u64, cache: Option<&'a BlockCache>) -> TableCursor<'a> {
         TableCursor {
             table: self,
-            blocks: self.index.get(&ks).map_or(&[], |b| &b[..]),
+            run: self.index.get(&ks),
+            blocks: self.index.get(&ks).map_or(&[], |run| &run.blocks[..]),
             cache,
             bi: 0,
             block: None,
@@ -672,11 +1166,12 @@ impl Table {
 /// or backward.
 pub(crate) struct TableCursor<'a> {
     table: &'a Table,
+    run: Option<&'a Run>,
     blocks: &'a [BlockHandle],
     cache: Option<&'a BlockCache>,
     /// The loaded block's index; `blocks.len()` once exhausted.
     bi: usize,
-    block: Option<Arc<[u8]>>,
+    block: Option<Block<'a>>,
     /// Where the loaded block's entries end, and its restart count.
     end: usize,
     restarts: usize,
@@ -709,6 +1204,27 @@ impl<'a> TableCursor<'a> {
         Some((&self.key, value.clone().map(|v| &block[v])))
     }
 
+    /// Whether the table may hold `key`, whose [hash](key_hash) is
+    /// `hash`: false only if it does not, in which case there is no call
+    /// to [`seek`](Self::seek) for it.
+    pub fn may_hold(&self, key: &[u8], hash: u64) -> Result<bool> {
+        let Some(run) = self.run else {
+            return Ok(false);
+        };
+        let Some(block) = (self.blocks.partition_point(|b| &*b.sep <= key)).checked_sub(1) else {
+            return Ok(false);
+        };
+        match self.table.filter(run, block)? {
+            Some(filter) if !filter.may_hold(hash) => {
+                if let Some(cache) = self.cache {
+                    cache.counters().filtered.fetch_add(1, Relaxed);
+                }
+                Ok(false)
+            }
+            _ => Ok(true),
+        }
+    }
+
     /// Move to the first entry, if not yet started.
     pub fn start(&mut self) -> Result<()> {
         if !self.started {
@@ -738,7 +1254,7 @@ impl<'a> TableCursor<'a> {
         // start past it
         let target = self
             .blocks
-            .partition_point(|b| &*b.first_key <= probe)
+            .partition_point(|b| &*b.sep <= probe)
             .saturating_sub(1)
             .max(self.bi);
         if target != self.bi {
@@ -796,7 +1312,7 @@ impl<'a> TableCursor<'a> {
         // or, if all of it is past the probe, the block before does
         let Some(target) = self
             .blocks
-            .partition_point(|b| &*b.first_key <= probe)
+            .partition_point(|b| &*b.sep <= probe)
             .checked_sub(1)
         else {
             self.cur = None;
@@ -824,7 +1340,8 @@ impl<'a> TableCursor<'a> {
     /// Read block `bi`: its bytes and where its entries end.
     fn open_block(&mut self, bi: usize) -> Result<()> {
         let handle = &self.blocks[bi];
-        let block = self.table.block(handle, self.cache)?;
+        let table: &'a Table = self.table;
+        let block = table.block(handle, self.cache)?;
         let (end, restarts) = block_layout(&block).map_err(|o| self.table.bad_entry(handle, o))?;
         self.block = Some(block);
         self.end = end;
@@ -961,6 +1478,12 @@ struct Clock {
 struct Counters {
     hits: AtomicU64,
     misses: AtomicU64,
+    /// Block reads that went to a mapping, not to the cache at all.
+    mapped: AtomicU64,
+    /// Point reads a filter answered.
+    filtered: AtomicU64,
+    /// Scans of a group that skipped a table for its filter.
+    filtered_scans: AtomicU64,
     evictions: AtomicU64,
     probes: AtomicU64,
     probe_misses: AtomicU64,
@@ -1060,6 +1583,11 @@ impl BlockCache {
         Ok(block)
     }
 
+    /// Count a scan of one group that a table's filter kept out of it.
+    pub fn filtered_scan(&self) {
+        self.counters().filtered_scans.fetch_add(1, Relaxed);
+    }
+
     /// Count a point read that searched a block, and whether the block
     /// held what it looked for.
     fn probed(&self, found: bool) {
@@ -1101,6 +1629,9 @@ impl BlockCache {
         ReadStats {
             cache_hits: sum(|c| &c.hits),
             cache_misses: sum(|c| &c.misses),
+            mapped_reads: sum(|c| &c.mapped),
+            filtered_probes: sum(|c| &c.filtered),
+            filtered_scans: sum(|c| &c.filtered_scans),
             cache_evictions: sum(|c| &c.evictions),
             table_probes: sum(|c| &c.probes),
             table_probe_misses: sum(|c| &c.probe_misses),
@@ -1147,7 +1678,7 @@ mod tests {
         let t = Table::open(&path, 1).unwrap();
         let cache = BlockCache::new(1 << 20);
         assert_eq!(t.epoch(), 42);
-        assert!(t.index[&1].len() > 1, "spans several blocks");
+        assert!(t.index[&1].blocks.len() > 1, "spans several blocks");
 
         let get = |ks, k| {
             t.get(ks, &key(k), &cache)
@@ -1301,13 +1832,19 @@ mod tests {
         let t = Table::open(&path, 1).unwrap();
         let cache = BlockCache::new(1 << 20);
         assert!(t.get(1, &key(10), &cache).unwrap().is_some());
-        // odd keys are absent, but fall inside a block
-        assert!(t.get(1, &key(11), &cache).unwrap().is_none());
-        // no such keyspace: no block is read
+        // odd keys are absent, but fall inside a block: the filter
+        // answers for nearly all of them, and the rest read the block
+        for i in (1..2000).step_by(2) {
+            assert!(t.get(1, &key(i), &cache).unwrap().is_none());
+        }
+        // no such keyspace: nothing is asked
         assert!(t.get(3, &key(10), &cache).unwrap().is_none());
         let stats = cache.read_stats();
-        assert_eq!((stats.table_probes, stats.table_probe_misses), (2, 1));
-        assert_eq!((stats.cache_hits, stats.cache_misses), (1, 1));
+        let misses = stats.table_probe_misses;
+        assert!((1..30).contains(&misses), "{misses}");
+        assert_eq!(stats.table_probes, 1 + misses);
+        assert_eq!(stats.filtered_probes, 1000 - misses);
+        assert_eq!(stats.cache_hits + stats.cache_misses, 1 + misses);
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -1505,6 +2042,85 @@ mod tests {
     }
 
     #[test]
+    fn the_index_keeps_short_separators_and_what_each_keyspace_holds() {
+        let path = tmp("separators");
+        let rows = grouped_rows();
+        let mut b = TableBuilder::create(&path, 256).unwrap();
+        b.begin_keyspace(3).unwrap();
+        for (k, v) in &rows {
+            b.push(k, v.as_deref()).unwrap();
+        }
+        b.begin_keyspace(4).unwrap();
+        b.push(b"only", Some(b"one")).unwrap();
+        b.finish(1).unwrap();
+        let t = Table::open(&path, 1).unwrap();
+        let cache = BlockCache::new(1 << 20);
+
+        let values = rows.iter().flat_map(|(_, v)| v);
+        assert_eq!(
+            t.totals(3),
+            RunTotals {
+                entries: rows.len() as u64,
+                tombstones: rows.iter().filter(|(_, v)| v.is_none()).count() as u64,
+                key_bytes: rows.iter().map(|(k, _)| k.len() as u64).sum(),
+                value_bytes: values.map(|v| v.len() as u64).sum(),
+                block_bytes: t.totals(3).block_bytes,
+            }
+        );
+        // blocks are most of a table and cost a little more than they hold
+        let held = t.totals(3).block_bytes + t.totals(4).block_bytes;
+        assert!(held < t.size() && held > t.size() / 2, "{held}");
+        let only = RunTotals {
+            entries: 1,
+            tombstones: 0,
+            key_bytes: 4,
+            value_bytes: 3,
+            // three varints, the key, the value, a restart, the count
+            // of restarts and the checksum
+            block_bytes: 3 + 4 + 3 + 4 + 4 + 4,
+        };
+        assert_eq!(t.totals(4), only);
+        assert_eq!(t.totals(9), RunTotals::default());
+
+        // the first separator is the first key; each one after is as much
+        // of its block's first key as tells it from the key before
+        let blocks = &t.index[&3].blocks;
+        assert!(blocks.len() > 4, "{}", blocks.len());
+        assert_eq!(&*blocks[0].sep, &rows[0].0[..]);
+        let block_of = |k: &[u8]| blocks.partition_point(|b| &*b.sep <= k) - 1;
+        let mut shortened = 0;
+        for pair in rows.windows(2) {
+            let (before, first) = (&pair[0].0, &pair[1].0);
+            let bi = block_of(first);
+            if block_of(before) == bi {
+                continue;
+            }
+            let sep = &*blocks[bi].sep;
+            assert!(&before[..] < sep && sep <= &first[..]);
+            assert_eq!(sep.len(), shared_prefix(before, first) + 1);
+            if sep == &first[..] {
+                continue;
+            }
+            shortened += 1;
+            // a separator that is no key: nothing is there, the key after
+            // it is the block's first and the key before it ends the last
+            assert!(t.get(3, sep, &cache).unwrap().is_none());
+            let mut c = t.cursor(3, Some(&cache));
+            c.seek(sep).unwrap();
+            assert_eq!(c.current().unwrap().0, &first[..]);
+            let mut c = t.cursor(3, Some(&cache));
+            c.seek_back(sep).unwrap();
+            assert_eq!(c.current().unwrap().0, &before[..]);
+        }
+        assert!(shortened > 2, "{shortened}");
+        for (k, v) in &rows {
+            let (block, range) = t.get(3, k, &cache).unwrap().expect("present");
+            assert_eq!(range.map(|r| &block[r]), v.as_deref());
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn shared_prefixes_and_short_headers_make_a_smaller_table() {
         let path = tmp("smaller");
         // forty groups of two hundred members, each with a count: the
@@ -1533,6 +2149,263 @@ mod tests {
             "{} bytes on disk against {plain} unshared",
             t.size()
         );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_mapped_table_reads_as_a_cached_one_and_checks_each_block_once() {
+        let path = tmp("mapped");
+        build(&path);
+        let t = Table::open(&path, 1).unwrap();
+        let cache = BlockCache::new(1 << 20);
+        let value = |t: &Table, i: u32| {
+            let found = t.get(1, &key(i), &cache).unwrap();
+            found.map(|(block, range)| range.map(|r| block[r].to_vec()))
+        };
+        let walk = |t: &Table| {
+            let mut c = t.cursor(1, Some(&cache));
+            c.start().unwrap();
+            let mut keys = Vec::new();
+            while let Some((k, _)) = c.current() {
+                keys.push(k.to_vec());
+                c.advance().unwrap();
+            }
+            keys
+        };
+        let cached: Vec<_> = (0..2001).map(|i| value(&t, i)).collect();
+        let cached_walk = walk(&t);
+        let before = cache.read_stats();
+        assert!(before.cache_misses > 1 && before.mapped_reads == 0);
+
+        t.set_mapped(true).unwrap();
+        assert!(t.is_mapped());
+        let mapped: Vec<_> = (0..2001).map(|i| value(&t, i)).collect();
+        assert_eq!(mapped, cached);
+        assert_eq!(walk(&t), cached_walk);
+        let after = cache.read_stats();
+        assert_eq!(
+            (after.cache_hits, after.cache_misses),
+            (before.cache_hits, before.cache_misses),
+            "the cache is not asked"
+        );
+        assert!(after.mapped_reads >= 1000);
+        // a block held from the mapping outlives the table's being mapped
+        let (held, range) = t.get(1, &key(0), &cache).unwrap().unwrap();
+        t.set_mapped(false).unwrap();
+        assert_eq!(&held[range.unwrap()], &[1, 0]);
+        assert_eq!(value(&t, 4), Some(Some(vec![1, 4])));
+        assert_eq!(cache.read_stats().mapped_reads, after.mapped_reads + 1);
+        // and it can be mapped again
+        t.set_mapped(true).unwrap();
+        assert_eq!(value(&t, 4), Some(Some(vec![1, 4])));
+        drop(held);
+        drop(t);
+
+        // damage is caught at the first touch of the block it is in
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[MAGIC.len() + 10] ^= 0xff;
+        std::fs::write(&path, &bytes).unwrap();
+        let t = Table::open(&path, 1).unwrap();
+        t.set_mapped(true).unwrap();
+        assert!(matches!(
+            t.get(1, &key(0), &cache),
+            Err(Error::Corrupt { .. })
+        ));
+        assert!(matches!(
+            t.get(1, &key(0), &cache),
+            Err(Error::Corrupt { .. })
+        ));
+        assert!(t.get(1, &key(1998), &cache).unwrap().is_some());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn compressed_blocks_read_back_and_only_what_shrinks_is_compressed() {
+        let path = tmp("packed");
+        let text = |i: u32| format!("the value of row {i:06}, as rows go").into_bytes();
+        let noise = |i: u32| -> Vec<u8> {
+            let word = |j: u32| crate::hash::stable(&[i.to_le_bytes(), j.to_le_bytes()].concat());
+            (0..8).flat_map(|j| word(j).to_le_bytes()).collect()
+        };
+        let mut b = TableBuilder::create(&path, DEFAULT_BLOCK_SIZE).unwrap();
+        // text compressed, text as it is, and noise that will not compress
+        for (ks, compress) in [(1, true), (2, false), (3, true)] {
+            b.begin_keyspace(ks).unwrap();
+            b.compress(compress);
+            for i in 0..2000 {
+                let value = if ks == 3 { noise(i) } else { text(i) };
+                b.push(&key(i), Some(&value)).unwrap();
+            }
+        }
+        b.finish(1).unwrap();
+        let t = Table::open(&path, 1).unwrap();
+        let (packed, plain, noisy) = (t.totals(1), t.totals(2), t.totals(3));
+        assert_eq!(packed.bytes(), plain.bytes());
+        assert!(
+            packed.block_bytes < plain.block_bytes / 2,
+            "{packed:?} {plain:?}"
+        );
+        assert!(noisy.block_bytes > noisy.value_bytes);
+        assert_eq!(t.plain_bytes(), plain.block_bytes + noisy.block_bytes);
+        assert!(t.index[&1].blocks.iter().all(|b| b.packed()));
+        assert!(t.index[&3].blocks.iter().all(|b| !b.packed()));
+
+        let cache = BlockCache::new(1 << 20);
+        let value = |ks: u64, i: u32| {
+            let (block, range) = t.get(ks, &key(i), &cache).unwrap().unwrap();
+            block[range.unwrap()].to_vec()
+        };
+        let walk = |cache: Option<&BlockCache>| {
+            let mut c = t.cursor(1, cache);
+            c.start().unwrap();
+            let mut n = 0;
+            while let Some((k, v)) = c.current() {
+                assert_eq!((k, v), (&key(n)[..], Some(&text(n)[..])));
+                n += 1;
+                c.advance().unwrap();
+            }
+            let mut back = t.cursor(1, cache);
+            back.start_back().unwrap();
+            assert_eq!(back.current().unwrap().0, &key(1999)[..]);
+            n
+        };
+        for i in 0..2000 {
+            assert_eq!(value(1, i), text(i));
+        }
+        assert!(t.get(1, &key(2000), &cache).unwrap().is_none());
+        // the cache holds blocks as they were before compression
+        assert!(cache.used() as u64 > plain.block_bytes * 9 / 10);
+        assert_eq!(walk(Some(&cache)), 2000);
+        assert_eq!(walk(None), 2000, "straight from disk, as compaction reads");
+
+        // mapped, the compressed blocks still come through the cache
+        t.set_mapped(true).unwrap();
+        let before = cache.read_stats();
+        for i in 0..2000 {
+            assert_eq!(value(1, i), text(i));
+        }
+        let after = cache.read_stats();
+        assert_eq!(after.mapped_reads, before.mapped_reads);
+        assert_eq!(after.cache_hits, before.cache_hits + 2000);
+        for i in 0..2000 {
+            assert_eq!(value(2, i), text(i));
+            assert_eq!(value(3, i), noise(i));
+        }
+        let last = cache.read_stats();
+        assert_eq!(last.mapped_reads, after.mapped_reads + 4000);
+        assert_eq!(last.cache_misses, after.cache_misses);
+        drop(t);
+
+        // what does not decompress to its length is not a block
+        let mut stored = Vec::new();
+        let block = text(1).repeat(40);
+        assert!(pack(&block, &mut stored));
+        assert_eq!(unpack(&stored).as_deref(), Some(&block[..]));
+        assert_eq!(unpack(&stored[..stored.len() - 1]), None);
+        assert_eq!(unpack(&[]), None);
+        stored[0] ^= 1;
+        assert_eq!(unpack(&stored), None);
+        let mut huge = Vec::new();
+        varint::put(&mut huge, u64::MAX >> 1);
+        assert_eq!(unpack(&huge), None);
+        assert!(!pack(&noise(1), &mut stored));
+
+        // damage to a compressed block is caught where it is read
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[MAGIC.len() + 10] ^= 0xff;
+        std::fs::write(&path, &bytes).unwrap();
+        let t = Table::open(&path, 1).unwrap();
+        let cache = BlockCache::new(1 << 20);
+        assert!(matches!(
+            t.get(1, &key(0), &cache),
+            Err(Error::Corrupt { .. })
+        ));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn filters_answer_for_keys_and_groups_that_are_not_there() {
+        let path = tmp("filters");
+        // keyspace 1: even keys, over more blocks than one filter covers.
+        // keyspace 2: groups named by two bytes, five members each, the
+        // even groups only.
+        let member = |g: u16, m: u16| [g.to_be_bytes(), m.to_be_bytes()].concat();
+        let mut b = TableBuilder::create(&path, 32).unwrap();
+        b.begin_keyspace(1).unwrap();
+        for i in (0..20_000).step_by(2) {
+            b.push(&key(i), Some(&[1, i as u8])).unwrap();
+        }
+        b.begin_keyspace(2).unwrap();
+        b.group_by(|_| Some(2));
+        for g in (0..6_000u16).step_by(2) {
+            for m in 0..5 {
+                b.push(&member(g, m), Some(&[m as u8])).unwrap();
+            }
+        }
+        b.finish(1).unwrap();
+
+        let t = Table::open(&path, 1).unwrap();
+        assert!(t.blocks(1) > FILTER_BLOCKS && t.blocks(2) > FILTER_BLOCKS);
+        assert_eq!(
+            t.index[&1].filters.len(),
+            t.blocks(1).div_ceil(FILTER_BLOCKS)
+        );
+        assert_eq!(t.filter_bytes(), 0, "none read yet");
+        let cache = BlockCache::new(1 << 20);
+        for i in (0..20_000).step_by(2) {
+            assert!(t.get(1, &key(i), &cache).unwrap().is_some(), "{i}");
+        }
+        let found = cache.read_stats();
+        assert_eq!((found.table_probes, found.filtered_probes), (10_000, 0));
+        for i in (1..20_000).step_by(2) {
+            assert!(t.get(1, &key(i), &cache).unwrap().is_none(), "{i}");
+        }
+        let missed = cache.read_stats();
+        let read = missed.table_probes - found.table_probes;
+        assert_eq!(missed.filtered_probes + read, 10_000);
+        assert!(read < 100, "{read} absent keys read a block");
+        // about nine bits for each of 10,000 keys
+        let held = t.filter_bytes();
+        assert!((10_000..16_000).contains(&held), "{held}");
+
+        // a cursor asked for keys in order skips the same reads
+        let c = t.cursor(1, Some(&cache));
+        assert!(c.may_hold(&key(4), key_hash(&key(4))).unwrap());
+        let odd = (1..20_000).step_by(2);
+        let let_through = odd
+            .filter(|&i| c.may_hold(&key(i), key_hash(&key(i))).unwrap())
+            .count();
+        assert_eq!(let_through as u64, read);
+
+        // every group that is there is found, wherever its rows fall
+        // among the filters, and few that are not
+        let group = |g: u16| {
+            let (lo, hi) = (member(g, 0), member(g, u16::MAX));
+            t.may_hold_group(2, &g.to_be_bytes(), &lo, &hi)
+        };
+        assert!((0..6_000).step_by(2).all(group));
+        let wrong = (1..6_000).step_by(2).filter(|&g| group(g)).count();
+        assert!(wrong < 60, "{wrong} absent groups let through");
+        assert!(!group(7_001), "past the last key");
+        assert!(
+            !t.may_hold_group(9, &[0, 0], &[0, 0], &[0, 1]),
+            "no such keyspace"
+        );
+        drop(c);
+        drop(t);
+
+        // a damaged filter fails the read that asks it
+        let mut bytes = std::fs::read(&path).unwrap();
+        let t = Table::open(&path, 1).unwrap();
+        let at = t.index[&1].filters[0].offset as usize;
+        drop(t);
+        bytes[at + 30] ^= 0xff;
+        std::fs::write(&path, &bytes).unwrap();
+        let t = Table::open(&path, 1).unwrap();
+        assert!(matches!(
+            t.get(1, &key(0), &cache),
+            Err(Error::Corrupt { .. })
+        ));
         std::fs::remove_file(&path).unwrap();
     }
 

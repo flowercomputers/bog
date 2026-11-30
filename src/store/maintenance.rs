@@ -188,6 +188,9 @@ impl Shared {
             std::hint::spin_loop()
         }
         let compacted = self.compact_while_over().map(|_| ());
+        // checkpoints and compactions plan as they finish; this is for the
+        // pass that was only asked to follow the reads
+        self.plan_tiers();
         checkpointed.and(compacted)
     }
 }
