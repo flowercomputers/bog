@@ -617,6 +617,36 @@ impl<K: Data, V: Data> GroupReader<K, V> {
         Ok(!out.is_empty())
     }
 
+    fn count(&self, snap: &Snapshot<'_>, key: &K) -> Result<Delta> {
+        if let GroupSource::Arranged {
+            totals: Some(totals),
+            ..
+        } = self.source
+        {
+            return Ok(snap.get(totals, key)?.map_or(0, |t| *t));
+        }
+        let k = || Bound::Included(key.clone());
+        let mut n = 0;
+        for r in self.scan(snap, k(), k(), false) {
+            n += r?.2;
+        }
+        Ok(n)
+    }
+
+    fn count_tx(&self, tx: &mut WriteTx<'_>, key: &K) -> Result<Delta> {
+        if let GroupSource::Arranged {
+            totals: Some(totals),
+            ..
+        } = self.source
+        {
+            return Ok(tx.keyspace(totals).get(key)?.map_or(0, |t| *t));
+        }
+        let mut out = Vec::new();
+        let k = || Bound::Included(key.clone());
+        self.scan_tx(tx, k(), k(), false, &mut out)?;
+        Ok(out.iter().map(|r| r.2).sum())
+    }
+
     fn subscribe(&self, store: &Store, after: u64) -> Subscription<(K, V, Delta)> {
         match self.source {
             GroupSource::Arranged { id, .. } => Subscription::new(subscribe::Arranged {
@@ -682,6 +712,16 @@ impl<'a, K: Data, V: Data> GroupRead<'a, K, V> {
         self.group(key, true)
     }
 
+    /// `key`'s distinct values, ascending, without their multiplicities.
+    pub fn members(&self, key: &K) -> impl Iterator<Item = Result<V>> + 'a {
+        self.group(key, false).map(|r| r.map(|(v, _)| v))
+    }
+
+    /// `key`'s distinct values, descending.
+    pub fn members_rev(&self, key: &K) -> impl Iterator<Item = Result<V>> + 'a {
+        self.group(key, true).map(|r| r.map(|(v, _)| v))
+    }
+
     /// The rows of every key in `bounds`, in key then value order: one
     /// scan, however many groups it spans.
     pub fn range(
@@ -717,6 +757,16 @@ impl<'a, K: Data, V: Data> GroupRead<'a, K, V> {
             |s| reader.contains(s, key),
             |tx| reader.contains_tx(tx, key),
         )
+    }
+
+    /// How many rows `key` has: the sum of its values' multiplicities,
+    /// zero for an absent key. One lookup where the view keeps a total
+    /// per key, which a view over `key_by` rows does; a view over
+    /// `distinct`, `reduce` or `top_k` scans the group.
+    pub fn count(&self, key: &K) -> Result<Delta> {
+        let reader = self.reader;
+        self.at
+            .with(|s| reader.count(s, key), |tx| reader.count_tx(tx, key))
     }
 
     /// Every row, in key then value order.

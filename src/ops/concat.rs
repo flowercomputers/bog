@@ -49,15 +49,17 @@ impl<T: Data, C: Chain<Out = T>> Stream<T, C> {
     }
 }
 
-impl<K, V, C> Grouped<K, V, C>
+impl<K, V, M, C> Rows<K, V, M, C>
 where
     K: Data,
     V: Data,
+    M: Kind,
     C: Chain<Out = (K, V)>,
 {
-    /// Union with another grouped (or keyed) stream on the same key.
-    /// Costs nothing by itself: what consumes the union takes both as
-    /// inputs.
+    /// Union with another grouped or keyed stream on the same key. The
+    /// result is grouped, even of two keyed streams: both may hold the
+    /// key. Costs nothing by itself: what consumes the union takes both
+    /// as inputs.
     pub fn concat(&self, other: &impl GroupedFeed<K, V>) -> Grouped<K, V> {
         let mut inputs = self.flow.inputs();
         inputs.extend(other.inputs());

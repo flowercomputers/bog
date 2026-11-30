@@ -388,6 +388,55 @@ where
         self.aggregated("max", greatest::<K, V>, Take::Last(1))
     }
 
+    /// The value of each key that `f` ranks least, `f` seeing each
+    /// value and its multiplicity; of several ranked alike, the least
+    /// value. "Lowest rank, then most common" is
+    /// `min_by_key(|v, n| (v.rank, Reverse(n)))`. Reads the whole group
+    /// of a changed key, where [`min`](Self::min) reads one row.
+    pub fn min_by_key<B: Ord, F>(&self, mut f: F) -> Keyed<K, V>
+    where
+        F: FnMut(&V, Delta) -> B + Send + 'static,
+    {
+        let logic = move |_: &K, vals: &[(V, Delta)]| {
+            // `min_by_key` keeps the first of equals: the least value
+            let best = vals.iter().min_by_key(|(v, d)| f(v, *d));
+            best.expect("a group has a row").0.clone()
+        };
+        self.aggregated("min_by_key", logic, Take::Whole)
+    }
+
+    /// The value of each key that `f` ranks greatest; of several ranked
+    /// alike, the greatest value. See [`min_by_key`](Self::min_by_key).
+    pub fn max_by_key<B: Ord, F>(&self, mut f: F) -> Keyed<K, V>
+    where
+        F: FnMut(&V, Delta) -> B + Send + 'static,
+    {
+        let logic = move |_: &K, vals: &[(V, Delta)]| {
+            // `max_by_key` keeps the last of equals: the greatest value
+            let best = vals.iter().max_by_key(|(v, d)| f(v, *d));
+            best.expect("a group has a row").0.clone()
+        };
+        self.aggregated("max_by_key", logic, Take::Whole)
+    }
+
+    /// The `n` distinct values of each key that `f` ranks greatest,
+    /// greatest first; of several ranked alike, the greater value
+    /// first. One row per key, since a group has no order but its
+    /// values' own. Reads the whole group of a changed key, where
+    /// [`top_k`](Self::top_k) reads `k` rows.
+    pub fn top_by<B: Ord, F>(&self, n: usize, mut f: F) -> Keyed<K, Vec<V>>
+    where
+        F: FnMut(&V, Delta) -> B + Send + 'static,
+    {
+        let logic = move |_: &K, vals: &[(V, Delta)]| {
+            let mut ranked: Vec<(B, &V)> = vals.iter().map(|(v, d)| (f(v, *d), v)).collect();
+            ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(a.1)));
+            ranked.truncate(n);
+            ranked.into_iter().map(|(_, v)| v.clone()).collect()
+        };
+        self.aggregated("top_by", logic, Take::Whole)
+    }
+
     pub(crate) fn aggregated<O: Data, F>(&self, kind: &str, logic: F, take: Take) -> Keyed<K, O>
     where
         F: FnMut(&K, &[(V, Delta)]) -> O + Send + 'static,
